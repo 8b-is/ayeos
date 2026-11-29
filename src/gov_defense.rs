@@ -131,9 +131,9 @@ pub fn build_gov_defense_assurance_report() -> GovDefenseAssuranceReport {
         },
         SovereignControlStatus {
             control_id: "AYE-DEF-10-PHX-BASE243-SENTINEL",
-            threat_addressed: "Unbounded agent rumination, float-drift classifier tampering, & covert compressed proxy spoofing",
-            frameworks: "ISO/IEC 42001:2023 | NIST AI RMF GOVERN/MEASURE | pocoo.8b.is PRINTABLE = HELD AND READ",
-            mechanism: "ayeos::phx_sentinel 64-byte L1 cache-line Base-243 engine (320-trit PhxBase243Line64 + 240-trit PhxFirewallThought64, TwoHeats, mod-108 mala exit, .ospop Base-243 LUT, #![forbid(unsafe_code)])",
+            threat_addressed: "Unbounded agent rumination, float-drift classifier tampering, & unsigned/over-privileged kernel model loads",
+            frameworks: "ISO/IEC 42001:2023 | NIST AI RMF GOVERN/MEASURE | AYETLM01 Zero-Authority | pocoo.8b.is PRINTABLE = HELD AND READ",
+            mechanism: "ayeos::phx_sentinel 64B L1 Base-243 engine + PHXOSPOP v1 Ed25519-signed C64-static (<=2 KiB) slab loader with monotonic seq floor, BLAKE3 digest, zero authority mask (CAP_SHELL|CAP_NET_EGRESS|CAP_LEDGER_SIGN|CAP_FIREWALL_MUTATE==0), & mod-108 mala exit",
             fp_ops: 0,
             authority_bits: 0,
             verified: true,
