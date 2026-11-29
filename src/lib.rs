@@ -18,6 +18,7 @@ pub mod memnet_fabric;
 pub mod mt6631;
 pub mod oxicast;
 pub mod phoenix_audio;
+pub mod phx_sentinel;
 pub mod pool;
 pub mod prng;
 pub mod quant;

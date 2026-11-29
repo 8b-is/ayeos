@@ -214,8 +214,18 @@ impl MemnetFabricBackend {
             "{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
             mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
         );
-        let hostname = if !client_hostname.trim().is_empty() {
-            client_hostname.trim().to_ascii_lowercase()
+        // AYE-AUDIT-17: Sanitize untrusted DHCP Option 12 hostname strictly to RFC 1123 ASCII
+        // labels (`[a-z0-9-]`, max 63 chars) to prevent DNS TXT / JSON / HTML injection.
+        let sanitized_host: String = client_hostname
+            .trim()
+            .to_ascii_lowercase()
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+            .take(63)
+            .collect();
+        let sanitized_host = sanitized_host.trim_matches('-').to_string();
+        let hostname = if !sanitized_host.is_empty() {
+            sanitized_host
         } else if is_pi {
             format!("ayeos-pi-{}", &mac_hex[6..12])
         } else if is_ipxe {
@@ -300,9 +310,17 @@ impl MemnetFabricBackend {
             alive: true,
         };
 
+        // AYE-AUDIT-17: Bound MEMNET node and DHCP lease tables (256 max) to prevent
+        // LAN MAC-flooding OOM exhaustion while preserving mother_node at index 0.
+        const MAX_MEMNET_NODES: usize = 256;
+        const MAX_MEMNET_LEASES: usize = 256;
+
         if let Some(existing) = self.nodes.iter_mut().find(|n| n.host == node.host) {
             *existing = node.clone();
         } else {
+            if self.nodes.len() >= MAX_MEMNET_NODES && self.nodes.len() > 1 {
+                self.nodes.remove(1);
+            }
             self.nodes.push(node.clone());
         }
 
@@ -310,7 +328,7 @@ impl MemnetFabricBackend {
             mac,
             assigned_ip,
             hostname,
-            vendor_class: vendor_class.to_string(),
+            vendor_class: vendor_class.chars().take(128).collect(),
             is_ipxe,
             is_raspberry_pi: is_pi,
             bootfile_url,
@@ -323,6 +341,9 @@ impl MemnetFabricBackend {
         if let Some(existing_lease) = self.leases.iter_mut().find(|l| l.mac == mac) {
             *existing_lease = lease.clone();
         } else {
+            if self.leases.len() >= MAX_MEMNET_LEASES {
+                self.leases.remove(0);
+            }
             self.leases.push(lease.clone());
         }
 
@@ -1253,5 +1274,35 @@ mod tests {
         assert_eq!(&offer[16..20], &[0, 0, 0, 0]); // yiaddr must stay 0.0.0.0
         assert_eq!(&offer[20..24], &[172, 16, 47, 47]); // siaddr = Mother Node
         assert!(String::from_utf8_lossy(&offer[240..]).contains("Raspberry Pi Boot"));
+    }
+
+    #[test]
+    fn aye_audit_17_sanitizes_dhcp_hostname_and_bounds_lease_flood() {
+        let mut backend = MemnetFabricBackend::new(
+            [172, 16, 47, 76],
+            8432,
+            DhcpChannelMode::PureProxyDhcpNoIp,
+        );
+
+        let lease = backend.register_or_update_dhcp_peer(
+            [0x02, 0x00, 0x00, 0x00, 0x00, 0x01],
+            "PXEClient",
+            "",
+            "evil;role=admin\r\n<script>alert(1)</script>",
+        );
+        assert!(!lease.hostname.contains(';'));
+        assert!(!lease.hostname.contains('<'));
+        assert!(!lease.hostname.contains('\n'));
+        assert!(lease
+            .hostname
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-'));
+
+        for i in 0u16..300 {
+            let mac = [0x02, 0x11, 0x22, 0x33, (i >> 8) as u8, (i & 0xFF) as u8];
+            backend.register_or_update_dhcp_peer(mac, "PXEClient", "", "flood-peer");
+        }
+        assert!(backend.leases.len() <= 256);
+        assert!(backend.nodes.len() <= 256);
     }
 }

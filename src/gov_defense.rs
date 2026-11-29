@@ -111,6 +111,33 @@ pub fn build_gov_defense_assurance_report() -> GovDefenseAssuranceReport {
             authority_bits: 0,
             verified: true,
         },
+        SovereignControlStatus {
+            control_id: "AYE-DEF-08-OXICAST-CSRF-CAP",
+            threat_addressed: "Unauthenticated PXE SD flash RCE, Host-header iPXE/bash injection, & cross-origin LAN CSRF (AYE-AUDIT-12..14)",
+            frameworks: "NIST SP 800-53 AC-3/SI-10/SC-8 | OWASP ASVS V4/V13 | CWE-78/CWE-352",
+            mechanism: "Fail-closed X-AyeOS-Flash-Cap token + strict /dev/sdX|/dev/mmcblkN allowlist + Host header RFC sanitizer + zero wildcard CORS + same-origin POST CSRF gate",
+            fp_ops: 0,
+            authority_bits: 0,
+            verified: true,
+        },
+        SovereignControlStatus {
+            control_id: "AYE-DEF-09-DAEMON-FABRIC-DOS",
+            threat_addressed: "Slowloris socket exhaustion, capsule JSON OOM, DHCP MAC-flooding OOM, & 4x ternary sparsity misreporting (AYE-AUDIT-15..17)",
+            frameworks: "NIST SP 800-53 SC-5/SI-10 | CWE-400/CWE-770",
+            mechanism: "5s read/write timeouts on TCP+UNIX ayeosd sockets, 64 MiB capsule & dim<=16384 caps, 256-entry MEMNET lease/node FIFO bounds, RFC 1123 DHCP hostname sanitizer, & exact 4-lane trit sparsity_bps",
+            fp_ops: 0,
+            authority_bits: 0,
+            verified: true,
+        },
+        SovereignControlStatus {
+            control_id: "AYE-DEF-10-PHX-BASE243-SENTINEL",
+            threat_addressed: "Unbounded agent rumination, float-drift classifier tampering, & covert compressed proxy spoofing",
+            frameworks: "ISO/IEC 42001:2023 | NIST AI RMF GOVERN/MEASURE | pocoo.8b.is PRINTABLE = HELD AND READ",
+            mechanism: "ayeos::phx_sentinel 64-byte L1 cache-line Base-243 engine (320-trit PhxBase243Line64 + 240-trit PhxFirewallThought64, TwoHeats, mod-108 mala exit, .ospop Base-243 LUT, #![forbid(unsafe_code)])",
+            fp_ops: 0,
+            authority_bits: 0,
+            verified: true,
+        },
     ];
 
     let commercial_tiers = vec![
@@ -166,8 +193,8 @@ mod tests {
     fn gov_defense_report_has_zero_floats_and_full_controls() {
         let rep = build_gov_defense_assurance_report();
         assert_eq!(rep.fp_ops, 0);
-        assert_eq!(rep.verified_controls, 7);
-        assert_eq!(rep.total_controls, 7);
+        assert_eq!(rep.verified_controls, 10);
+        assert_eq!(rep.total_controls, 10);
         assert_eq!(rep.assurance_ratio_pq, RationalPq { p: 1, q: 1 });
         assert_eq!(rep.commercial_tiers.len(), 4);
     }

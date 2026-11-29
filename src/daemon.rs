@@ -116,6 +116,8 @@ fn main() {
                         let g = ConnGuard(Arc::clone(&conns_clone));
                         thread::spawn(move || {
                             let _guard = g;
+                            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                            let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(5)));
                             handle_memnet(stream, &s, &n);
                         });
                     }
@@ -140,6 +142,8 @@ fn main() {
             let g = ConnGuard(Arc::clone(&conns_clone));
             thread::spawn(move || {
                 let _guard = g;
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(5)));
                 handle_memnet(stream, &s, &n);
             });
         }
@@ -179,25 +183,32 @@ fn main() {
                             .and_then(|s| s.to_str())
                             .unwrap_or("unnamed"),
                     );
-                    match std::fs::read_to_string(path) {
-                        Ok(json_str) => match TernaryMatrix::from_capsule_json(&json_str) {
-                            Ok(mat) => {
-                                let mut store = store.write().unwrap();
-                                if let Some(existing) = store.iter_mut().find(|m| m.name == name) {
-                                    existing.matrix = mat;
-                                    existing.name = name.to_string();
-                                    println!("replaced capsule '{name}'");
-                                } else {
-                                    store.push(NamedMatrix {
-                                        name: name.to_string(),
-                                        matrix: mat,
-                                    });
-                                    println!("loaded capsule '{name}'");
+                    const MAX_CAPSULE_JSON_BYTES: u64 = 64 * 1024 * 1024;
+                    match std::fs::metadata(path) {
+                        Ok(meta) if meta.len() > MAX_CAPSULE_JSON_BYTES => {
+                            println!("load refused (AYE-AUDIT-15): file exceeds 64 MiB safety cap");
+                        }
+                        Ok(_) => match std::fs::read_to_string(path) {
+                            Ok(json_str) => match TernaryMatrix::from_capsule_json(&json_str) {
+                                Ok(mat) => {
+                                    let mut store = store.write().unwrap();
+                                    if let Some(existing) = store.iter_mut().find(|m| m.name == name) {
+                                        existing.matrix = mat;
+                                        existing.name = name.to_string();
+                                        println!("replaced capsule '{name}'");
+                                    } else {
+                                        store.push(NamedMatrix {
+                                            name: name.to_string(),
+                                            matrix: mat,
+                                        });
+                                        println!("loaded capsule '{name}'");
+                                    }
                                 }
-                            }
-                            Err(e) => println!("load failed: {e}"),
+                                Err(e) => println!("load failed: {e}"),
+                            },
+                            Err(e) => println!("read error: {e}"),
                         },
-                        Err(e) => println!("read error: {e}"),
+                        Err(e) => println!("stat error: {e}"),
                     }
                 }
             }

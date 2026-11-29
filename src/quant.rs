@@ -148,9 +148,22 @@ impl TernaryMatrix {
     }
 
     /// Zero-code sparsity in basis points (`0..=10000`, where `10000 = 100.00%`).
+    /// Counts all 4 packed 2-bit trits per byte (`code == 1` represents trit `0`) (`AYE-AUDIT-16`).
     pub fn sparsity_bps(&self) -> u64 {
         let total = (self.dim as u64).saturating_mul(self.dim as u64).max(1);
-        let zeros = self.codes.iter().filter(|&&c| (c & 0x03) == 1).count() as u64;
+        let mut zeros: u64 = 0;
+        let mut remaining = total;
+        for &c in &self.codes {
+            for lane in 0..4u8 {
+                if remaining == 0 {
+                    break;
+                }
+                if ((c >> (lane * 2)) & 0x03) == 1 {
+                    zeros += 1;
+                }
+                remaining -= 1;
+            }
+        }
         zeros.saturating_mul(10_000) / total
     }
 
@@ -172,6 +185,9 @@ impl TernaryMatrix {
                 .ok_or_else(|| format!("{key} must be a positive dimension"))
         };
         let dim = dimension("dim")?;
+        if dim > 16_384 {
+            return Err("capsule dimension exceeds AYE-AUDIT-15 safety ceiling (16384)".into());
+        }
         let in_features = dimension("in_features")?;
         if dim != in_features {
             return Err(
