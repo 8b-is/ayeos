@@ -100,7 +100,9 @@ def main():
                 f"[500Hz Loader] Found live AyeOS handset at {dev_path} — sending AOTA reboot-to-fastboot...",
                 flush=True,
             )
-            res = dbg.execute_request({"cmd": "ota_reboot"}, device_path=dev_path)
+            res = dbg.execute_request(
+                {"cmd": "ota_reboot"}, device_path=dev_path, allow_hw_write=True
+            )
             print(f"[500Hz Loader] AOTA response: {res}", flush=True)
     except Exception as exc:
         print(f"[500Hz Loader] Note: AOTA trigger skipped ({exc})", flush=True)

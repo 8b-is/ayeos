@@ -19,6 +19,7 @@ use crate::boot_mt6768::build_cpio_newc_initramfs;
 use crate::desktop::{
     build_ayeos_desktop_json, render_ayeos_desktop_html, AyeosDesktopState, PresenceLocation,
 };
+use crate::genesis::generate_csprng_key_32;
 use crate::memnet::{MemnetAddress, MemnetNode};
 use crate::memnet_fabric::{
     build_memnet_fabric_json, detect_local_ipv4, spawn_memnet_dns_and_dhcp_daemons,
@@ -33,11 +34,53 @@ use std::fs;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Default Sovereign OxiCast × AyeOS TCP/UDP port (`8b-is` × `432 Hz` = `8432`).
 pub const AYEOS_OXICAST_PORT: u16 = 8432;
+
+/// Bounded concurrency ceilings to prevent thread-per-request DoS exhaustion.
+pub const MAX_CONCURRENT_HTTP_CONNS: usize = 32;
+pub const MAX_CONCURRENT_TFTP_XFERS: usize = 16;
+const MAX_NETBOOT_ARTIFACT_BYTES: u64 = 64 * 1024 * 1024;
+
+struct ActiveSlotGuard(Arc<AtomicUsize>);
+
+impl Drop for ActiveSlotGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn try_acquire_slot(counter: &Arc<AtomicUsize>, max: usize) -> Option<ActiveSlotGuard> {
+    counter
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+            if cur < max {
+                Some(cur + 1)
+            } else {
+                None
+            }
+        })
+        .ok()
+        .map(|_| ActiveSlotGuard(Arc::clone(counter)))
+}
+
+fn generate_oxicast_session_token() -> String {
+    if let Ok(env_tok) = std::env::var("AYEOS_OXICAST_TOKEN") {
+        let trimmed = env_tok.trim();
+        if trimmed.len() >= 32
+            && trimmed
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return trimmed.to_string();
+        }
+    }
+    let key = generate_csprng_key_32().expect("OS CSPRNG unavailable for OxiCast session token");
+    hex::encode(key)
+}
 
 /// RFC 1350 TFTP opcodes for diskless Raspberry Pi 4 & iPXE network boot.
 pub const TFTP_OP_RRQ: u16 = 1;
@@ -69,6 +112,7 @@ pub struct AyeosOxicastState {
     pub tftp_blocks_served: u64,
     pub peer_mother_host: String,
     pub netboot_dir: PathBuf,
+    pub session_token: String,
     pub memnet_fabric: Arc<Mutex<MemnetFabricBackend>>,
     pub desktop: Arc<Mutex<AyeosDesktopState>>,
 }
@@ -108,6 +152,7 @@ impl Default for AyeosOxicastState {
             tftp_blocks_served: 0,
             peer_mother_host: "self".to_string(),
             netboot_dir: detect_default_netboot_dir(),
+            session_token: generate_oxicast_session_token(),
             memnet_fabric: Arc::new(Mutex::new(fabric)),
             desktop: Arc::new(Mutex::new(AyeosDesktopState::default())),
         }
@@ -196,6 +241,23 @@ pub fn json_escape_str(input: &str) -> String {
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
             c if (c as u32) < 0x20 => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Escape a string for safe inclusion inside HTML text nodes and quoted HTML attributes
+/// (`&`, `<`, `>`, `"`, `'`). Prevents Stored XSS in server-rendered HTML dashboards.
+pub fn html_escape_str(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() + 16);
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#x27;"),
             c => out.push(c),
         }
     }
@@ -385,87 +447,162 @@ default_entry: 1\n\
     )
 }
 
+fn canonical_allowed_netboot_filename(base_lower: &str) -> Option<&'static str> {
+    match base_lower {
+        "bootx64.efi" => Some("BOOTX64.EFI"),
+        "bootia32.efi" => Some("BOOTIA32.EFI"),
+        "bootaa64.efi" => Some("BOOTAA64.EFI"),
+        "limine-bios-pxe.bin" => Some("limine-bios-pxe.bin"),
+        "limine-bios.sys" => Some("limine-bios.sys"),
+        "limine-uefi-cd.bin" => Some("limine-uefi-cd.bin"),
+        "ayeos-x86_64.elf" => Some("ayeos-x86_64.elf"),
+        "kernel8.img" => Some("kernel8.img"),
+        "start4.elf" => Some("start4.elf"),
+        "start4cd.elf" => Some("start4cd.elf"),
+        "start4db.elf" => Some("start4db.elf"),
+        "start4x.elf" => Some("start4x.elf"),
+        "fixup4.dat" => Some("fixup4.dat"),
+        "fixup4cd.dat" => Some("fixup4cd.dat"),
+        "fixup4db.dat" => Some("fixup4db.dat"),
+        "fixup4x.dat" => Some("fixup4x.dat"),
+        "bootcode.bin" => Some("bootcode.bin"),
+        "bcm2711-rpi-4-b.dtb" => Some("bcm2711-rpi-4-b.dtb"),
+        "bcm2711-rpi-400.dtb" => Some("bcm2711-rpi-400.dtb"),
+        "bcm2711-rpi-cm4.dtb" => Some("bcm2711-rpi-cm4.dtb"),
+        "ayeos_baremetal_image.bin" => Some("ayeos_baremetal_Image.bin"),
+        "ayeos_boot_b_gz.img" => Some("ayeos_boot_b_gz.img"),
+        _ => None,
+    }
+}
+
+fn is_safe_dtbo_filename(name: &str) -> bool {
+    if name.len() < 6 || name.len() > 69 || !name.ends_with(".dtbo") {
+        return false;
+    }
+    let stem = &name[..name.len() - 5];
+    !stem.is_empty()
+        && stem
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn is_pi_serial_prefix(seg: &str) -> bool {
+    seg.len() == 8 && seg.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn read_contained_netboot_file(canon_root: &Path, candidate: &Path) -> Option<Vec<u8>> {
+    // Canonicalize target and strictly verify containment under canonical netboot_dir.
+    // Blocks any symlink or relative traversal escaping netboot_dir.
+    let canon_target = fs::canonicalize(candidate).ok()?;
+    if !canon_target.starts_with(canon_root) {
+        return None;
+    }
+    let meta = fs::metadata(&canon_target).ok()?;
+    if !meta.is_file() || meta.len() > MAX_NETBOOT_ARTIFACT_BYTES {
+        return None;
+    }
+    fs::read(&canon_target).ok()
+}
+
 /// Resolve a requested netboot filename (`config.txt`, `cmdline.txt`, `limine.conf`, `ayeos.ipxe`,
 /// `ayeos-x86_64.elf`, `BOOTX64.EFI`, `limine-bios-pxe.bin`, `limine-bios.sys`, `kernel8.img`,
 /// `start4.elf`, `fixup4.dat`, `bcm2711-rpi-4-b.dtb`) for HTTP (`/boot/<name>`) or TFTP (`UDP :69`).
+///
+/// Enforces an explicit safe filename allowlist and `fs::canonicalize()` containment strictly
+/// within `netboot_dir` (blocking path traversal and symlink escapes).
 pub fn resolve_netboot_artifact(
     filename: &str,
     host_with_port: &str,
     netboot_dir: &Path,
 ) -> Option<Vec<u8>> {
-    // Normalize Windows/UEFI backslashes and strip any Raspberry Pi serial prefix or leading `/boot/`
+    if filename.is_empty()
+        || filename.len() > 256
+        || filename.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return None;
+    }
+
+    // Normalize Windows/UEFI backslashes and strip leading `/` or `boot/`
     let normalized = filename.replace('\\', "/");
+    if normalized.contains("..") {
+        return None;
+    }
     let clean = normalized
         .trim_start_matches('/')
         .trim_start_matches("boot/");
-    let basename = clean.rsplit('/').next().unwrap_or(clean);
-    let base_lower = basename.to_ascii_lowercase();
+    if clean.is_empty() || clean.starts_with('/') {
+        return None;
+    }
 
-    match base_lower.as_str() {
-        "ayeos.ipxe" | "autoexec.ipxe" | "boot.ipxe" => {
-            Some(build_ayeos_ipxe_script(host_with_port).into_bytes())
-        }
-        "limine.conf" | "limine.cfg" => {
-            Some(build_limine_pxe_config_txt(host_with_port).into_bytes())
-        }
-        "config.txt" => Some(build_pi_netboot_config_txt().into_bytes()),
-        "cmdline.txt" => Some(build_pi_netboot_cmdline_txt(host_with_port).into_bytes()),
-        "enable-diskless-pxe.sh" => {
-            let ip_only = host_with_port.split(':').next().unwrap_or("oxicast.local");
-            Some(build_pi_eeprom_pxe_enabler_script(ip_only).into_bytes())
-        }
-        "flash-ayeos-pi4.sh" => Some(build_flash_ayeos_pi4_script(host_with_port).into_bytes()),
-        "ayeos-initramfs.cpio" | "initramfs.cpio" => {
-            Some(synthesize_live_ayeos_initramfs(host_with_port))
-        }
-        _ => {
-            // Look up inside `netboot_dir`, `/usr/share/limine`, `/boot/firmware`, or `/boot`
-            let mut rel = clean.to_string();
-            if rel.contains("..") {
-                return None;
+    let segments: Vec<&str> = clean.split('/').collect();
+    if segments.iter().any(|s| s.is_empty() || *s == "." || *s == "..") {
+        return None;
+    }
+
+    // Strip optional 8-hex-char Raspberry Pi serial directory prefix (e.g. `deadbeef/start4.elf`)
+    let rel_segments: &[&str] = if segments.len() >= 2 && is_pi_serial_prefix(segments[0]) {
+        &segments[1..]
+    } else {
+        &segments[..]
+    };
+
+    let (is_overlay, leaf) = match rel_segments {
+        [single] => (false, *single),
+        ["overlays", dtbo] if is_safe_dtbo_filename(dtbo) => (true, *dtbo),
+        _ => return None,
+    };
+
+    let base_lower = leaf.to_ascii_lowercase();
+    if !is_overlay {
+        match base_lower.as_str() {
+            "ayeos.ipxe" | "autoexec.ipxe" | "boot.ipxe" => {
+                return Some(build_ayeos_ipxe_script(host_with_port).into_bytes());
             }
-            let canonical_efi = match base_lower.as_str() {
-                "bootx64.efi" => Some("BOOTX64.EFI"),
-                "bootia32.efi" => Some("BOOTIA32.EFI"),
-                "bootaa64.efi" => Some("BOOTAA64.EFI"),
-                _ => None,
-            };
-            // If Pi requested `<8-hex-serial>/start4.elf`, also try without serial prefix
-            for search_root in [
-                netboot_dir,
-                Path::new("/home/hue/source/8b-is/ayeos/netboot"),
-                Path::new("/var/lib/ayeos/netboot"),
-                Path::new("/home/hue/.cache/oxicast-pi/netboot"),
-                Path::new("/usr/share/limine"),
-                Path::new("/boot/firmware"),
-                Path::new("/boot"),
-            ] {
-                let direct = search_root.join(&rel);
-                if let Ok(bytes) = fs::read(&direct) {
-                    return Some(bytes);
-                }
-                let by_base = search_root.join(basename);
-                if let Ok(bytes) = fs::read(&by_base) {
-                    return Some(bytes);
-                }
-                if let Some(upper_efi) = canonical_efi {
-                    let by_upper = search_root.join(upper_efi);
-                    if let Ok(bytes) = fs::read(&by_upper) {
-                        return Some(bytes);
-                    }
-                }
-                let overlay_path = search_root.join("overlays").join(basename);
-                if let Ok(bytes) = fs::read(&overlay_path) {
-                    return Some(bytes);
-                }
+            "limine.conf" | "limine.cfg" => {
+                return Some(build_limine_pxe_config_txt(host_with_port).into_bytes());
             }
-            if base_lower == "kernel8.img" {
-                return Some(crate::boot_mt6768::synthesize_aarch64_mt6768_kernel_image());
+            "config.txt" => return Some(build_pi_netboot_config_txt().into_bytes()),
+            "cmdline.txt" => return Some(build_pi_netboot_cmdline_txt(host_with_port).into_bytes()),
+            "enable-diskless-pxe.sh" => {
+                let ip_only = host_with_port.split(':').next().unwrap_or("oxicast.local");
+                return Some(build_pi_eeprom_pxe_enabler_script(ip_only).into_bytes());
             }
-            let _ = &mut rel;
-            None
+            "flash-ayeos-pi4.sh" => {
+                return Some(build_flash_ayeos_pi4_script(host_with_port).into_bytes());
+            }
+            "ayeos-initramfs.cpio" | "initramfs.cpio" => {
+                return Some(synthesize_live_ayeos_initramfs(host_with_port));
+            }
+            _ => {}
         }
     }
+
+    let canon_root = fs::canonicalize(netboot_dir).ok();
+    if is_overlay {
+        let root = canon_root?;
+        let candidate = root.join("overlays").join(leaf);
+        return read_contained_netboot_file(&root, &candidate);
+    }
+
+    let canonical_name = canonical_allowed_netboot_filename(&base_lower)?;
+    if let Some(root) = canon_root {
+        // Try exact allowlisted canonical name first, then lowercase alias if distinct
+        let cand_canon = root.join(canonical_name);
+        if let Some(bytes) = read_contained_netboot_file(&root, &cand_canon) {
+            return Some(bytes);
+        }
+        if base_lower != canonical_name {
+            let cand_lower = root.join(&base_lower);
+            if let Some(bytes) = read_contained_netboot_file(&root, &cand_lower) {
+                return Some(bytes);
+            }
+        }
+    }
+
+    if base_lower == "kernel8.img" {
+        return Some(crate::boot_mt6768::synthesize_aarch64_mt6768_kernel_image());
+    }
+    None
 }
 
 /// Parse an RFC 1350 TFTP Read Request (`RRQ`, opcode `1`) packet and return `(filename, mode)`.
@@ -532,15 +669,26 @@ pub fn parse_tftp_rrq_options(packet: &[u8]) -> (usize, bool) {
 }
 
 /// Spawn the Pure-Rust RFC 1350 + RFC 2347 (`OACK`) TFTP Server (`UDP :69` if root/CAP_NET_BIND_SERVICE,
-/// falling back to `UDP :6969`) so diskless Raspberry Pi 4s can TFTP-boot directly from this AyeOS node!
+/// falling back to `UDP :6969`) with bounded concurrency (`MAX_CONCURRENT_TFTP_XFERS`).
+/// Binds to `127.0.0.1` by default (override via `AYEOS_OXICAST_BIND` or `SanctuaryRunConfig.bind_host`).
 pub fn spawn_ayeos_tftp_server(state: Arc<Mutex<AyeosOxicastState>>, host_with_port: String) {
+    spawn_ayeos_tftp_server_on(state, host_with_port, default_oxicast_bind_host());
+}
+
+/// Spawn the TFTP server bound to an explicit host address with bounded concurrency.
+pub fn spawn_ayeos_tftp_server_on(
+    state: Arc<Mutex<AyeosOxicastState>>,
+    host_with_port: String,
+    bind_host: String,
+) {
     std::thread::spawn(move || {
-        let sock = UdpSocket::bind("0.0.0.0:69")
-            .or_else(|_| UdpSocket::bind("0.0.0.0:6969"));
+        let sock = UdpSocket::bind((bind_host.as_str(), 69))
+            .or_else(|_| UdpSocket::bind((bind_host.as_str(), 6969)));
         let sock = match sock {
             Ok(s) => s,
             Err(_) => return,
         };
+        let active_xfers = Arc::new(AtomicUsize::new(0));
         let mut buf = [0u8; 1500];
         loop {
             let (len, peer_addr) = match sock.recv_from(&mut buf) {
@@ -551,6 +699,11 @@ pub fn spawn_ayeos_tftp_server(state: Arc<Mutex<AyeosOxicastState>>, host_with_p
             let Some((filename, _mode)) = parse_tftp_rrq(&req_pkt) else {
                 continue;
             };
+            let Some(slot_guard) = try_acquire_slot(&active_xfers, MAX_CONCURRENT_TFTP_XFERS) else {
+                let err = build_tftp_error_packet(0, "AyeOS TFTP server busy");
+                let _ = sock.send_to(&err, peer_addr);
+                continue;
+            };
             let (blksize, wants_tsize) = parse_tftp_rrq_options(&req_pkt);
             println!("📦 [ayeOS TFTP] Peer {peer_addr} requested '{filename}' (blksize={blksize}, tsize={wants_tsize})");
             let netboot_dir = state
@@ -559,9 +712,11 @@ pub fn spawn_ayeos_tftp_server(state: Arc<Mutex<AyeosOxicastState>>, host_with_p
                 .unwrap_or_else(|_| detect_default_netboot_dir());
             let host_clone = host_with_port.clone();
             let state_clone = Arc::clone(&state);
+            let xfer_bind = bind_host.clone();
 
             std::thread::spawn(move || {
-                let Ok(xfer_sock) = UdpSocket::bind("0.0.0.0:0") else {
+                let _slot = slot_guard;
+                let Ok(xfer_sock) = UdpSocket::bind((xfer_bind.as_str(), 0)) else {
                     return;
                 };
                 // 250ms fast-retransmit timer (well below Raspberry Pi 4 ROM's 1000ms abort timer!)
@@ -1115,6 +1270,7 @@ pub fn render_ayeos_oxicast_html(state: &AyeosOxicastState) -> String {
 </footer>
 <audio id="phoenix-audio" preload="none"></audio>
 <script>
+const AYEOS_SESSION_TOKEN = "{}";
 let playing = false;
 function toggleAudio() {{
   const el = document.getElementById('phoenix-audio');
@@ -1131,13 +1287,21 @@ function toggleAudio() {{
   }}
 }}
 function setPreset(name) {{
-  fetch('/api/oxicast/preset', {{ method: 'POST', body: name }});
+  fetch('/api/oxicast/preset', {{
+    method: 'POST',
+    headers: {{ 'Authorization': 'Bearer ' + AYEOS_SESSION_TOKEN }},
+    body: name
+  }});
 }}
 async function flashPxeSd() {{
   const btn = document.getElementById('pxe-sd-btn');
   btn.textContent = '⏳ Flashing /dev/sda...';
   try {{
-    const r = await fetch('/api/ayeos/flash-pxe-sd', {{ method: 'POST', body: '/dev/sda' }});
+    const r = await fetch('/api/ayeos/flash-pxe-sd', {{
+      method: 'POST',
+      headers: {{ 'Authorization': 'Bearer ' + AYEOS_SESSION_TOKEN }},
+      body: '/dev/sda'
+    }});
     const j = await r.json();
     btn.textContent = j.ok ? '🟢 PXE SD Ready!' : ('⚠️ ' + (j.error || 'Insert SD Card'));
   }} catch (_e) {{
@@ -1189,9 +1353,10 @@ requestAnimationFrame(draw);
 </script>
 </body>
 </html>"#,
-        json_escape_str(&state.receiver_name),
-        json_escape_str(&state.markdown_title),
-        json_escape_str(&state.markdown_body),
+        html_escape_str(&state.receiver_name),
+        html_escape_str(&state.markdown_title),
+        html_escape_str(&state.markdown_body),
+        json_escape_str(&state.session_token),
     )
 }
 
@@ -1217,8 +1382,9 @@ pub fn build_universal_receivers_json(default_host_port: &str) -> String {
 /// Render the zero-float Universal OxiCast Receiver Portal (`/oxicast/rx`) for Raspberry Pi,
 /// Smart TVs (Miracast / AirPlay / Chromecast / UPnP), USB-C DP monitors, and laptops.
 pub fn render_universal_rx_html(state: &AyeosOxicastState) -> String {
-    let kvm_host = std::env::var("RUSTYKVM_HOST")
+    let raw_kvm_host = std::env::var("RUSTYKVM_HOST")
         .unwrap_or_else(|_| crate::desktop::DEFAULT_RUSTYKVM_ADDR.to_string());
+    let kvm_host = sanitize_host_header(&raw_kvm_host, crate::desktop::DEFAULT_RUSTYKVM_ADDR);
     format!(
         r#"<!doctype html>
 <html lang="en">
@@ -1262,9 +1428,9 @@ pub fn render_universal_rx_html(state: &AyeosOxicastState) -> String {
 </main>
 </body>
 </html>"#,
-        json_escape_str(&state.receiver_name),
-        json_escape_str(&kvm_host),
-        json_escape_str(&kvm_host),
+        html_escape_str(&state.receiver_name),
+        html_escape_str(&kvm_host),
+        html_escape_str(&kvm_host),
     )
 }
 
@@ -1314,8 +1480,76 @@ pub fn is_valid_sd_block_device(dev: &str) -> bool {
     false
 }
 
-/// `AYE-AUDIT-14`: Reject cross-site CSRF on mutating `POST` routes using `Sec-Fetch-Site` and `Origin`.
+fn parse_authority_host_port(authority: &str, default_port: u16) -> Option<(String, u16)> {
+    if authority.is_empty()
+        || authority.len() > 160
+        || authority
+            .bytes()
+            .any(|b| b <= 0x20 || b == b'/' || b == b'?' || b == b'#' || b == b'@')
+    {
+        return None;
+    }
+    if let Some(rest) = authority.strip_prefix('[') {
+        let (host, after) = rest.split_once(']')?;
+        let port = if after.is_empty() {
+            default_port
+        } else {
+            let p_str = after.strip_prefix(':')?;
+            let p = p_str.parse::<u16>().ok()?;
+            if p == 0 {
+                return None;
+            }
+            p
+        };
+        return Some((format!("[{}]", host.to_ascii_lowercase()), port));
+    }
+    if let Some((h, p_str)) = authority.rsplit_once(':') {
+        if h.is_empty() || h.contains(':') {
+            return None;
+        }
+        let p = p_str.parse::<u16>().ok()?;
+        if p == 0 {
+            return None;
+        }
+        Some((h.to_ascii_lowercase(), p))
+    } else {
+        Some((authority.to_ascii_lowercase(), default_port))
+    }
+}
+
+fn parse_origin_host_port(origin: &str) -> Option<(String, u16)> {
+    let (default_port, authority) = if let Some(rest) = origin.strip_prefix("http://") {
+        (80u16, rest)
+    } else {
+        let rest = origin.strip_prefix("https://")?;
+        (443u16, rest)
+    };
+    parse_authority_host_port(authority, default_port)
+}
+
+fn constant_time_str_eq(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if ab.len() != bb.len() || ab.is_empty() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in ab.iter().zip(bb.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+/// `AYE-AUDIT-14` + Wave-0 strict Origin parsing:
+/// - Rejects missing or duplicate `Origin` headers on mutating requests.
+/// - Rejects `Sec-Fetch-Site` unless `same-origin`.
+/// - Parses exact `host` and `port` (blocking prefix bypasses like `http://localhost.evil.com:8432`
+///   or `http://127.0.0.1.evil.com:8432` and wrong-port loopback origins).
 pub fn is_same_origin_post_allowed(req: &str, host_header: &str) -> bool {
+    let Some((exp_host, exp_port)) = parse_authority_host_port(host_header.trim(), 80) else {
+        return false;
+    };
+    let mut origin_val: Option<&str> = None;
     for line in req.lines().skip(1) {
         if line.trim().is_empty() {
             break;
@@ -1323,24 +1557,67 @@ pub fn is_same_origin_post_allowed(req: &str, host_header: &str) -> bool {
         if let Some((k, v)) = line.split_once(':') {
             let key = k.trim().to_ascii_lowercase();
             let val = v.trim();
-            if key == "sec-fetch-site" && val.eq_ignore_ascii_case("cross-site") {
+            if key == "sec-fetch-site" && !val.eq_ignore_ascii_case("same-origin") {
                 return false;
             }
-            if key == "origin" && !val.is_empty() {
-                let stripped = val
-                    .strip_prefix("http://")
-                    .or_else(|| val.strip_prefix("https://"))
-                    .unwrap_or("");
-                if !stripped.eq_ignore_ascii_case(host_header)
-                    && !stripped.starts_with("127.0.0.1")
-                    && !stripped.starts_with("localhost")
-                {
+            if key == "origin" {
+                if origin_val.is_some() || val.is_empty() {
                     return false;
                 }
+                origin_val = Some(val);
             }
         }
     }
-    true
+    let Some(origin) = origin_val else {
+        return false;
+    };
+    let Some((orig_host, orig_port)) = parse_origin_host_port(origin) else {
+        return false;
+    };
+    if orig_port != exp_port {
+        return false;
+    }
+    orig_host == exp_host
+        || orig_host == "127.0.0.1"
+        || orig_host == "localhost"
+        || orig_host == "[::1]"
+}
+
+/// Verify constant-time Bearer / `X-AyeOS-Token` session token on mutating HTTP routes.
+pub fn verify_oxicast_session_auth(req: &str, expected_token: &str) -> bool {
+    if expected_token.len() < 16 {
+        return false;
+    }
+    for line in req.lines().skip(1) {
+        if line.trim().is_empty() {
+            break;
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            let key = k.trim().to_ascii_lowercase();
+            let val = v.trim();
+            if key == "authorization" {
+                if let Some(tok) = val
+                    .strip_prefix("Bearer ")
+                    .or_else(|| val.strip_prefix("bearer "))
+                {
+                    return constant_time_str_eq(tok.trim(), expected_token);
+                }
+            } else if key == "x-ayeos-token" {
+                return constant_time_str_eq(val, expected_token);
+            }
+        }
+    }
+    false
+}
+
+/// Default bind host for the OxiCast HTTP/TFTP daemon (`127.0.0.1` loopback by default;
+/// set `AYEOS_OXICAST_BIND=0.0.0.0` or pass `--allow-lan` / `--bind` for LAN opt-in).
+pub fn default_oxicast_bind_host() -> String {
+    std::env::var("AYEOS_OXICAST_BIND")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "127.0.0.1".to_string())
 }
 
 fn verify_flash_cap_header(req: &str) -> bool {
@@ -1379,6 +1656,7 @@ pub fn handle_ayeos_oxicast_http(
     default_host_port: &str,
 ) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
     let mut buf = [0u8; 8192];
     let n = match stream.read(&mut buf) {
         Ok(n) if n > 0 => n,
@@ -1404,15 +1682,30 @@ pub fn handle_ayeos_oxicast_http(
     let body_sep = req.find("\r\n\r\n").map(|i| i + 4).or_else(|| req.find("\n\n").map(|i| i + 2));
     let body = body_sep.map(|i| req[i..].trim()).unwrap_or("");
 
-    // Block cross-site CSRF on all mutating POST routes (AYE-AUDIT-14)
-    if method == "POST" && !is_same_origin_post_allowed(&req, &host_header) {
-        let err = "{\"ok\":false,\"error\":\"cross_origin_csrf_blocked_AYE_AUDIT_14\"}";
-        let resp = format!(
-            "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\n{SEC_HDRS}Content-Length: {}\r\nConnection: close\r\n\r\n{err}",
-            err.len()
-        );
-        let _ = stream.write_all(resp.as_bytes());
-        return;
+    // Block cross-site CSRF AND unauthenticated calls on ALL mutating POST routes
+    if method == "POST" {
+        if !is_same_origin_post_allowed(&req, &host_header) {
+            let err = "{\"ok\":false,\"error\":\"cross_origin_csrf_blocked_AYE_AUDIT_14\"}";
+            let resp = format!(
+                "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\n{SEC_HDRS}Cache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{err}",
+                err.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            return;
+        }
+        let expected_token = state
+            .lock()
+            .map(|g| g.session_token.clone())
+            .unwrap_or_default();
+        if !verify_oxicast_session_auth(&req, &expected_token) {
+            let err = "{\"ok\":false,\"error\":\"bearer_session_token_required\"}";
+            let resp = format!(
+                "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nWWW-Authenticate: Bearer realm=\"ayeos-oxicast\"\r\n{SEC_HDRS}Cache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{err}",
+                err.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            return;
+        }
     }
 
     match (method, path) {
@@ -1423,7 +1716,7 @@ pub fn handle_ayeos_oxicast_http(
                 render_ayeos_oxicast_html(&guard)
             };
             let resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n{SEC_HDRS}Cache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                 html.len(),
                 html
             );
@@ -1797,6 +2090,7 @@ echo \"[OK] Installed AyeOS bare-metal Pi 4 (BCM2711) image from http://{host_wi
 /// Configuration for `run_ayeos_sanctuary_daemon_with_config`.
 #[derive(Clone, Debug)]
 pub struct SanctuaryRunConfig {
+    pub bind_host: String,
     pub port: u16,
     pub peer_mother: Option<String>,
     pub proxy_dhcp_only: bool,
@@ -1808,6 +2102,7 @@ pub struct SanctuaryRunConfig {
 impl Default for SanctuaryRunConfig {
     fn default() -> Self {
         Self {
+            bind_host: default_oxicast_bind_host(),
             port: AYEOS_OXICAST_PORT,
             peer_mother: None,
             proxy_dhcp_only: false,
@@ -1819,7 +2114,8 @@ impl Default for SanctuaryRunConfig {
 }
 
 /// Start the full **AyeOS × OxiCast × PhoeniX Sanctuary & Peer-to-Peer iPXE/TFTP Server**
-/// using default settings.
+/// using default settings (`127.0.0.1` loopback by default; override with `AYEOS_OXICAST_BIND`
+/// or `SanctuaryRunConfig.bind_host`).
 pub fn run_ayeos_sanctuary_daemon(port: u16, peer_mother: Option<String>) {
     run_ayeos_sanctuary_daemon_with_config(SanctuaryRunConfig {
         port,
@@ -1829,9 +2125,14 @@ pub fn run_ayeos_sanctuary_daemon(port: u16, peer_mother: Option<String>) {
 }
 
 /// Start the **AyeOS × OxiCast × PhoeniX Sanctuary & Diskless PXE/TFTP Mother Node**
-/// with explicit ProxyDHCP / netboot / framebuffer options.
+/// with explicit bind address / ProxyDHCP / netboot / framebuffer options.
 pub fn run_ayeos_sanctuary_daemon_with_config(cfg: SanctuaryRunConfig) {
     let port = cfg.port;
+    let bind_host = if cfg.bind_host.trim().is_empty() {
+        "127.0.0.1".to_string()
+    } else {
+        cfg.bind_host.trim().to_string()
+    };
     let mut initial = AyeosOxicastState::default();
     if let Some(peer) = cfg.peer_mother {
         initial.peer_mother_host = peer;
@@ -1856,21 +2157,32 @@ pub fn run_ayeos_sanctuary_daemon_with_config(cfg: SanctuaryRunConfig) {
     }
 
     let state = Arc::new(Mutex::new(initial));
-    let default_host_port = format!("{local_ip_str}:{port}");
+    let default_host_port = if bind_host == "127.0.0.1" {
+        format!("127.0.0.1:{port}")
+    } else {
+        format!("{local_ip_str}:{port}")
+    };
 
-    // 0. Spawn MEMNET-backed DNS (:53 / :8053) + DHCP / ProxyDHCP / PXE / iPXE (:67 / :4011 / :6767)
+    // 0. Spawn MEMNET-backed DNS (`127.0.0.1:53/:8053` by default) + DHCP / ProxyDHCP / PXE / iPXE
     spawn_memnet_dns_and_dhcp_daemons(fabric_arc);
 
-    // 1. Spawn TFTP Netboot server (:69 / :6969) for SD-cardless Raspberry Pi 4 peers
-    spawn_ayeos_tftp_server(Arc::clone(&state), default_host_port.clone());
+    // 1. Spawn TFTP Netboot server (`bind_host:69` / `:6969`, bounded concurrency)
+    spawn_ayeos_tftp_server_on(
+        Arc::clone(&state),
+        default_host_port.clone(),
+        bind_host.clone(),
+    );
 
     // 2. Spawn .8a (8a∞) UDP broadcaster + optional /dev/fb0 HDMI screen refresher
     let state_bg = Arc::clone(&state);
     let enable_fb0 = cfg.enable_fb0;
+    let allow_lan_bcast = bind_host != "127.0.0.1" && bind_host != "::1";
     std::thread::spawn(move || {
         let udp = UdpSocket::bind("0.0.0.0:0").ok();
-        if let Some(ref s) = udp {
-            let _ = s.set_broadcast(true);
+        if allow_lan_bcast {
+            if let Some(ref s) = udp {
+                let _ = s.set_broadcast(true);
+            }
         }
         let mut tick: u64 = 0;
         loop {
@@ -1879,8 +2191,10 @@ pub fn run_ayeos_sanctuary_daemon_with_config(cfg: SanctuaryRunConfig) {
                 let pkt = guard.build_eight_a_udp_frame();
                 if let Some(ref s) = udp {
                     let _ = s.send_to(&pkt, ("127.0.0.1", port));
-                    let _ = s.send_to(&pkt, ("255.255.255.255", port));
-                    let _ = s.send_to(&pkt, ("255.255.255.255", 8888));
+                    if allow_lan_bcast {
+                        let _ = s.send_to(&pkt, ("255.255.255.255", port));
+                        let _ = s.send_to(&pkt, ("255.255.255.255", 8888));
+                    }
                 }
                 if enable_fb0 && tick % 4 == 0 {
                     let _ = paint_frame_to_hardware_fb0(&guard);
@@ -1891,14 +2205,14 @@ pub fn run_ayeos_sanctuary_daemon_with_config(cfg: SanctuaryRunConfig) {
         }
     });
 
-    // 3. Bind TCP HTTP OxiCast + iPXE server
-    let bind_addr = format!("0.0.0.0:{port}");
+    // 3. Bind TCP HTTP OxiCast + iPXE server (`127.0.0.1` by default, bounded concurrency)
+    let bind_addr = format!("{bind_host}:{port}");
     let Ok(listener) = TcpListener::bind(&bind_addr) else {
         eprintln!("[ayeos-sanctuary] could not bind {bind_addr}");
         return;
     };
     println!(
-        "[ayeOS Sanctuary] OxiCast TV + PhoeniX 384kHz + Diskless iPXE Server live on http://{bind_addr}/oxicast (mother={local_ip_str}, proxy_dhcp_only={})",
+        "[ayeOS Sanctuary] OxiCast TV + PhoeniX 384kHz + Diskless iPXE Server live on http://{bind_addr}/oxicast (mother={local_ip_str}, proxy_dhcp_only={}, max_conns={MAX_CONCURRENT_HTTP_CONNS})",
         cfg.proxy_dhcp_only
     );
     println!(
@@ -1908,10 +2222,18 @@ pub fn run_ayeos_sanctuary_daemon_with_config(cfg: SanctuaryRunConfig) {
     let _ = SystemTime::now().duration_since(UNIX_EPOCH);
     let _ = encode_wav_i16(&[], 48_000, 2);
 
-    for stream in listener.incoming().flatten() {
+    let active_http_conns = Arc::new(AtomicUsize::new(0));
+    for mut stream in listener.incoming().flatten() {
+        let Some(slot_guard) = try_acquire_slot(&active_http_conns, MAX_CONCURRENT_HTTP_CONNS) else {
+            let _ = stream.write_all(
+                b"HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: 31\r\nConnection: close\r\n\r\n{\"ok\":false,\"error\":\"too_busy\"}",
+            );
+            continue;
+        };
         let st = Arc::clone(&state);
         let hp = default_host_port.clone();
         std::thread::spawn(move || {
+            let _slot = slot_guard;
             handle_ayeos_oxicast_http(stream, &st, &hp);
         });
     }
@@ -2017,5 +2339,140 @@ mod tests {
         assert!(!is_same_origin_post_allowed(evil_req, "172.16.47.67:8432"));
         let ok_req = "POST /api/oxicast/cast HTTP/1.1\r\nHost: 172.16.47.67:8432\r\nOrigin: http://172.16.47.67:8432\r\nSec-Fetch-Site: same-origin\r\n\r\nhello";
         assert!(is_same_origin_post_allowed(ok_req, "172.16.47.67:8432"));
+
+        // Wave-0: Origin prefix CSRF bypasses, wrong ports, and missing Origin MUST be rejected
+        let evil_localhost_prefix = "POST /api/oxicast/cast HTTP/1.1\r\nHost: 127.0.0.1:8432\r\nOrigin: http://localhost.evil.com:8432\r\n\r\nhi";
+        assert!(!is_same_origin_post_allowed(evil_localhost_prefix, "127.0.0.1:8432"));
+        let evil_ip_prefix = "POST /api/oxicast/cast HTTP/1.1\r\nHost: 127.0.0.1:8432\r\nOrigin: http://127.0.0.1.evil.com:8432\r\n\r\nhi";
+        assert!(!is_same_origin_post_allowed(evil_ip_prefix, "127.0.0.1:8432"));
+        let evil_wrong_port = "POST /api/oxicast/cast HTTP/1.1\r\nHost: 127.0.0.1:8432\r\nOrigin: http://localhost:9999\r\n\r\nhi";
+        assert!(!is_same_origin_post_allowed(evil_wrong_port, "127.0.0.1:8432"));
+        let evil_userinfo = "POST /api/oxicast/cast HTTP/1.1\r\nHost: 127.0.0.1:8432\r\nOrigin: http://localhost@evil.com:8432\r\n\r\nhi";
+        assert!(!is_same_origin_post_allowed(evil_userinfo, "127.0.0.1:8432"));
+        let missing_origin = "POST /api/oxicast/cast HTTP/1.1\r\nHost: 127.0.0.1:8432\r\n\r\nhi";
+        assert!(!is_same_origin_post_allowed(missing_origin, "127.0.0.1:8432"));
+        let ok_loopback = "POST /api/oxicast/cast HTTP/1.1\r\nHost: 127.0.0.1:8432\r\nOrigin: http://localhost:8432\r\nSec-Fetch-Site: same-origin\r\n\r\nhi";
+        assert!(is_same_origin_post_allowed(ok_loopback, "127.0.0.1:8432"));
+
+        // Wave-0: Bearer/session token verification
+        let st = AyeosOxicastState::default();
+        let no_auth = "POST /api/oxicast/cast HTTP/1.1\r\nHost: 127.0.0.1:8432\r\nOrigin: http://127.0.0.1:8432\r\n\r\nhi";
+        assert!(!verify_oxicast_session_auth(no_auth, &st.session_token));
+        let bad_auth = "POST /api/oxicast/cast HTTP/1.1\r\nHost: 127.0.0.1:8432\r\nAuthorization: Bearer deadbeef\r\n\r\nhi";
+        assert!(!verify_oxicast_session_auth(bad_auth, &st.session_token));
+        let good_auth = format!(
+            "POST /api/oxicast/cast HTTP/1.1\r\nHost: 127.0.0.1:8432\r\nAuthorization: Bearer {}\r\n\r\nhi",
+            st.session_token
+        );
+        assert!(verify_oxicast_session_auth(&good_auth, &st.session_token));
+    }
+
+    #[test]
+    fn wave0_html_escaping_blocks_stored_xss_and_netboot_blocks_symlink_traversal() {
+        // 1. Stored XSS escaping in render_ayeos_oxicast_html and render_universal_rx_html
+        let st = AyeosOxicastState {
+            receiver_name: "<script>alert('rx')</script>".to_string(),
+            markdown_title: "\"><img src=x onerror=alert(1)>".to_string(),
+            markdown_body: "<svg/onload=alert('xss')>&'\"</svg>".to_string(),
+            ..Default::default()
+        };
+
+        let html = render_ayeos_oxicast_html(&st);
+        assert!(!html.contains("<script>alert('rx')</script>"));
+        assert!(!html.contains("<img src=x onerror=alert(1)>"));
+        assert!(!html.contains("<svg/onload=alert('xss')>"));
+        assert!(html.contains("&lt;script&gt;alert(&#x27;rx&#x27;)&lt;/script&gt;"));
+        assert!(html.contains("&quot;&gt;&lt;img src=x onerror=alert(1)&gt;"));
+
+        let rx_html = render_universal_rx_html(&st);
+        assert!(!rx_html.contains("<script>alert('rx')</script>"));
+        assert!(rx_html.contains("&lt;script&gt;alert(&#x27;rx&#x27;)&lt;/script&gt;"));
+
+        // 2. Default bind host is loopback 127.0.0.1
+        if std::env::var_os("AYEOS_OXICAST_BIND").is_none() {
+            assert_eq!(SanctuaryRunConfig::default().bind_host, "127.0.0.1");
+        }
+
+        // 3. Netboot artifact allowlist + canonicalize containment blocks traversal & symlinks
+        let nonce = generate_csprng_key_32().unwrap();
+        let base = std::env::temp_dir().join(format!(
+            "ayeos-netboot-test-{}",
+            hex::encode(&nonce[..8])
+        ));
+        let root = base.join("netboot");
+        let outside = base.join("secret.txt");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(&outside, b"TOP_SECRET_OUTSIDE").unwrap();
+        fs::write(root.join("start4.elf"), b"SAFE_PI4_FIRMWARE").unwrap();
+        fs::write(root.join("unlisted.txt"), b"NOT_ALLOWLISTED").unwrap();
+
+        #[cfg(unix)]
+        {
+            // Symlink with an allowlisted name pointing OUTSIDE netboot_dir MUST be rejected
+            std::os::unix::fs::symlink(&outside, root.join("fixup4.dat")).unwrap();
+            assert!(resolve_netboot_artifact("fixup4.dat", "127.0.0.1:8432", &root).is_none());
+            assert!(resolve_netboot_artifact("/boot/fixup4.dat", "127.0.0.1:8432", &root).is_none());
+        }
+
+        // Allowlisted real file inside netboot_dir succeeds
+        assert_eq!(
+            resolve_netboot_artifact("start4.elf", "127.0.0.1:8432", &root).as_deref(),
+            Some(b"SAFE_PI4_FIRMWARE".as_slice())
+        );
+        // Unlisted file inside netboot_dir is rejected
+        assert!(resolve_netboot_artifact("unlisted.txt", "127.0.0.1:8432", &root).is_none());
+        // Path traversal is rejected
+        assert!(resolve_netboot_artifact("../secret.txt", "127.0.0.1:8432", &root).is_none());
+        assert!(resolve_netboot_artifact("/etc/passwd", "127.0.0.1:8432", &root).is_none());
+
+        // 4. Bounded concurrency slot guard enforces ceiling and releases on drop
+        let counter = Arc::new(AtomicUsize::new(0));
+        let g1 = try_acquire_slot(&counter, 2).expect("slot 1");
+        let g2 = try_acquire_slot(&counter, 2).expect("slot 2");
+        assert!(try_acquire_slot(&counter, 2).is_none());
+        drop(g1);
+        assert!(try_acquire_slot(&counter, 2).is_some());
+        drop(g2);
+
+        // 5. End-to-end TCP HTTP handler enforces Origin + Bearer auth on POST
+        let st_arc = Arc::new(Mutex::new(AyeosOxicastState::default()));
+        let token = st_arc.lock().unwrap().session_token.clone();
+
+        let send_http = |raw_req: String| -> String {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let hp = format!("127.0.0.1:{}", addr.port());
+            let st_srv = Arc::clone(&st_arc);
+            let hp_srv = hp.clone();
+            let handle = std::thread::spawn(move || {
+                if let Ok((stream, _)) = listener.accept() {
+                    handle_ayeos_oxicast_http(stream, &st_srv, &hp_srv);
+                }
+            });
+            let mut client = TcpStream::connect(addr).unwrap();
+            let req = raw_req.replace("__HOST__", &hp);
+            client.write_all(req.as_bytes()).unwrap();
+            let mut resp = String::new();
+            let _ = client.read_to_string(&mut resp);
+            let _ = handle.join();
+            resp
+        };
+
+        let r_bad_origin = send_http(format!(
+            "POST /api/oxicast/cast HTTP/1.1\r\nHost: __HOST__\r\nOrigin: http://localhost.evil.com:8432\r\nAuthorization: Bearer {token}\r\nContent-Length: 5\r\n\r\nhello"
+        ));
+        assert!(r_bad_origin.starts_with("HTTP/1.1 403 Forbidden"));
+
+        let r_no_token = send_http(
+            "POST /api/oxicast/cast HTTP/1.1\r\nHost: __HOST__\r\nOrigin: http://__HOST__\r\nSec-Fetch-Site: same-origin\r\nContent-Length: 5\r\n\r\nhello".to_string()
+        );
+        assert!(r_no_token.starts_with("HTTP/1.1 401 Unauthorized"));
+
+        let r_ok = send_http(format!(
+            "POST /api/oxicast/cast HTTP/1.1\r\nHost: __HOST__\r\nOrigin: http://__HOST__\r\nSec-Fetch-Site: same-origin\r\nAuthorization: Bearer {token}\r\nContent-Length: 5\r\n\r\nhello"
+        ));
+        assert!(r_ok.starts_with("HTTP/1.1 200 OK"));
+
+        let _ = fs::remove_dir_all(&base);
     }
 }
