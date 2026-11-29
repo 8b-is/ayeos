@@ -1,11 +1,19 @@
 //! `8b-is/ayeos/src/genesis.rs`
 //! Deterministic Genesis Seed derived from N'to - The Sand Dealer (lzfdd8yLTCA) + L-E-A-R-N-I-N-G
-//! Plus `SovereignProfileVault` (per-profile DeepSeek-Engram + EntheAI isolation) and
-//! 64-byte `MEMNET` capability-enforced binary framing.
+//! Plus `SovereignProfileVault` (per-profile DeepSeek-Engram + EntheAI isolation with Encrypt-then-MAC)
+//! and 64-byte `MEMNET` capability-enforced binary framing with monotonic replay floor.
+//!
+//! Zero floating-point arithmetic (`FP_OPS = 0`): all phase coordinates use Q16.16 fixed point.
+
+#![deny(clippy::float_arithmetic)]
 
 pub const ENTROPY_URI: &str = "https://www.youtube.com/watch?v=lzfdd8yLTCA";
 pub const ENTROPY_TRACK: &str = "NTO::The_Sand_Dealer::PT8M16S::00:00:00->00:00:30->00:03:38";
 pub const LEARNING_AXIOM: &str = "{<3~L(ove),<3~L(ife),<3~L(earning ~= E as entropy nand energy, A as Apa&Anya&ALL family, R as recursion, N as Nate,Natelie quantum brother, I as I am not my body I have a body, N as N=NP Nate and Peter lol, G as Geometry)}";
+
+/// Q16.16 bounds matching [0.05, 0.95] = [3277/65536, 62259/65536].
+pub const ENTHEAI_MIN_Q16: i32 = 3_277;
+pub const ENTHEAI_MAX_Q16: i32 = 62_259;
 
 /// Capability bitmask enforced on every 64-byte `MEMNET` (`127.0.0.1:9876`) binary frame.
 pub mod cap_mask {
@@ -16,16 +24,17 @@ pub mod cap_mask {
     pub const OPENCODE_EXEC: u32 = 0x10;
 }
 
-/// Computes the 32-byte LINOSV Genesis Root and 8-band EntheAI initial phase vector
-pub fn derive_learning_genesis() -> ([u8; 32], [f32; 8]) {
+/// Computes the 32-byte LINOSV Genesis Root and 8-band EntheAI initial phase vector in Q16.16
+/// (`[3277 ..= 62259]`, i.e. `[5/100 ..= 95/100]`).
+pub fn derive_learning_genesis() -> ([u8; 32], [i32; 8]) {
     let mut hasher = blake3::Hasher::new_derive_key("8b-is::LINOSV::GENESIS::2026");
     hasher.update(ENTROPY_URI.as_bytes());
     hasher.update(ENTROPY_TRACK.as_bytes());
     hasher.update(LEARNING_AXIOM.as_bytes());
     let root: [u8; 32] = hasher.finalize().into();
 
-    // Map the 32-byte digest into the 8 harmonic bands of EntheAI [0.05 .. 0.95]
-    let mut phase_vector = [0.0f32; 8];
+    // Map the 32-byte digest into 8 Q16.16 harmonic bands [3277 .. 62259]
+    let mut phase_vector = [0i32; 8];
     for i in 0..8 {
         let chunk = u32::from_le_bytes([
             root[i * 4],
@@ -33,8 +42,8 @@ pub fn derive_learning_genesis() -> ([u8; 32], [f32; 8]) {
             root[i * 4 + 2],
             root[i * 4 + 3],
         ]);
-        let normalized = (chunk as f64) / (u32::MAX as f64);
-        phase_vector[i] = (0.05 + normalized * 0.90) as f32;
+        let scaled = (((chunk as u64) * 58_982) >> 32) as i32;
+        phase_vector[i] = (ENTHEAI_MIN_Q16 + scaled).clamp(ENTHEAI_MIN_Q16, ENTHEAI_MAX_Q16);
     }
 
     (root, phase_vector)
@@ -75,7 +84,7 @@ impl CapabilityTicket {
     }
 }
 
-fn constant_time_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
+pub fn constant_time_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
     let mut diff = 0u8;
     for i in 0..32 {
         diff |= a[i] ^ b[i];
@@ -84,18 +93,20 @@ fn constant_time_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
 }
 
 /// Per-profile isolated vault holding a 64K-slot DeepSeek-Engram N-gram table,
-/// 8-band EntheAI harmonic wave vector, and private KV arena.
+/// 8-band Q16.16 EntheAI harmonic wave vector, and private Q16.16 KV arena.
 /// Enforces deterministic zeroization on drop (`ZeroizeOnDrop` invariant).
 pub struct SovereignProfileVault {
     pub profile_id_hash: [u8; 32],
     engram_key: [u8; 32],
     engram_table: Vec<i32>,
-    pub entheai: [f32; 8],
-    pub kv_arena: Vec<f32>,
+    pub entheai: [i32; 8],
+    pub kv_arena: Vec<i32>,
 }
 
 impl SovereignProfileVault {
     pub const ENGRAM_SLOTS: usize = 65_536;
+    pub const ENGRAM_RAW_BYTES: usize = Self::ENGRAM_SLOTS * 4;
+    pub const ENGRAM_MAC_BYTES: usize = 32;
 
     /// Derives `profile_id_hash` and `engram_key` exclusively from a verified `CapabilityTicket.sub`
     /// combined with the LINOSV Genesis Root.
@@ -112,10 +123,11 @@ impl SovereignProfileVault {
         key_hasher.update(ticket.sub.as_bytes());
         let engram_key: [u8; 32] = key_hasher.finalize().into();
 
-        // Phase-modulate the profile's EntheAI vector subtly by profile_id_hash
+        // Phase-modulate the profile's Q16.16 EntheAI vector in [-1311 .. +1311] (~+-0.02 Q16)
         for i in 0..8 {
-            let delta = ((profile_id_hash[i] as f32) / 255.0 - 0.5) * 0.04;
-            entheai[i] = (entheai[i] + delta).clamp(0.05, 0.95);
+            let centered = (profile_id_hash[i] as i32) * 2 - 255; // [-255 .. +255]
+            let delta = (centered * 1_311) / 255;
+            entheai[i] = (entheai[i] + delta).clamp(ENTHEAI_MIN_Q16, ENTHEAI_MAX_Q16);
         }
 
         Self {
@@ -149,20 +161,40 @@ impl SovereignProfileVault {
         self.engram_table[slot]
     }
 
-    /// Encrypts/decrypts the engram state using `BLAKE3` keyed XOF stream cipher (`engram_state.bin`).
+    fn compute_engram_mac(&self, nonce: &[u8; 24], ciphertext: &[u8]) -> [u8; 32] {
+        let mut mac_hasher = blake3::Hasher::new_keyed(&self.engram_key);
+        mac_hasher.update(b"8b-is::engram_state.bin::mac\0");
+        mac_hasher.update(nonce);
+        mac_hasher.update(ciphertext);
+        mac_hasher.finalize().into()
+    }
+
+    /// Encrypts the engram state using `BLAKE3` keyed XOF stream cipher and appends a
+    /// 32-byte `BLAKE3` Encrypt-then-MAC authentication tag (`AYE-AUDIT-02`).
     pub fn seal_engram_state(&self, nonce: &[u8; 24]) -> Vec<u8> {
-        let mut raw = Vec::with_capacity(self.engram_table.len() * 4);
+        let mut raw = Vec::with_capacity(Self::ENGRAM_RAW_BYTES + Self::ENGRAM_MAC_BYTES);
         for &v in &self.engram_table {
             raw.extend_from_slice(&v.to_le_bytes());
         }
         self.apply_xof_stream(nonce, &mut raw);
+        let mac = self.compute_engram_mac(nonce, &raw);
+        raw.extend_from_slice(&mac);
         raw
     }
 
-    pub fn unseal_engram_state(&mut self, nonce: &[u8; 24], ciphertext: &[u8]) -> bool {
-        if ciphertext.len() != Self::ENGRAM_SLOTS * 4 {
+    /// Verifies the Encrypt-then-MAC tag in constant time before decrypting or mutating state.
+    pub fn unseal_engram_state(&mut self, nonce: &[u8; 24], sealed: &[u8]) -> bool {
+        if sealed.len() != Self::ENGRAM_RAW_BYTES + Self::ENGRAM_MAC_BYTES {
             return false;
         }
+        let (ciphertext, tag_slice) = sealed.split_at(Self::ENGRAM_RAW_BYTES);
+        let mut tag = [0u8; 32];
+        tag.copy_from_slice(tag_slice);
+        let expected = self.compute_engram_mac(nonce, ciphertext);
+        if !constant_time_eq_32(&tag, &expected) {
+            return false;
+        }
+
         let mut buf = ciphertext.to_vec();
         self.apply_xof_stream(nonce, &mut buf);
         for (i, chunk) in buf.chunks_exact(4).enumerate() {
@@ -186,7 +218,6 @@ impl SovereignProfileVault {
 
 impl Drop for SovereignProfileVault {
     fn drop(&mut self) {
-        // Deterministic ZeroizeOnDrop across all profile-sensitive buffers
         for b in &mut self.profile_id_hash {
             unsafe { std::ptr::write_volatile(b, 0) };
         }
@@ -197,10 +228,10 @@ impl Drop for SovereignProfileVault {
             unsafe { std::ptr::write_volatile(v, 0) };
         }
         for f in &mut self.entheai {
-            unsafe { std::ptr::write_volatile(f, 0.0) };
+            unsafe { std::ptr::write_volatile(f, 0i32) };
         }
         for f in &mut self.kv_arena {
-            unsafe { std::ptr::write_volatile(f, 0.0) };
+            unsafe { std::ptr::write_volatile(f, 0i32) };
         }
         std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
     }
@@ -210,6 +241,9 @@ impl Drop for SovereignProfileVault {
 /// - `[0..32]`: `prev_state_root` (chained `mem8` provenance hash)
 /// - `[32..64]`: `blake3_keyed_mac` over `(prev_state_root || epoch_u64 || cap_mask_u32 || payload)`
 pub const MEMNET_HEADER_LEN: usize = 64;
+
+/// 72-byte monotonic `MEMNET` v2 header (`prev_state_root[32] || epoch_u64[8] || mac[32]`).
+pub const MEMNET_V2_HEADER_LEN: usize = 72;
 
 pub fn encode_memnet_frame(
     mac_key: &[u8; 32],
@@ -264,6 +298,72 @@ pub fn verify_memnet_frame<'a>(
     Ok((prev_root, payload))
 }
 
+/// Encode a monotonic replay-protected v2 MEMNET frame embedding `epoch_u64` in the wire header
+/// (`AYE-AUDIT-06`).
+pub fn encode_memnet_frame_v2(
+    mac_key: &[u8; 32],
+    prev_state_root: &[u8; 32],
+    epoch: u64,
+    cap_mask: u32,
+    payload: &[u8],
+) -> Vec<u8> {
+    let mut h = blake3::Hasher::new_keyed(mac_key);
+    h.update(b"8b-is::MEMNET::v2\0");
+    h.update(prev_state_root);
+    h.update(&epoch.to_le_bytes());
+    h.update(&cap_mask.to_le_bytes());
+    h.update(payload);
+    let mac: [u8; 32] = h.finalize().into();
+
+    let mut frame = Vec::with_capacity(MEMNET_V2_HEADER_LEN + payload.len());
+    frame.extend_from_slice(prev_state_root);
+    frame.extend_from_slice(&epoch.to_le_bytes());
+    frame.extend_from_slice(&mac);
+    frame.extend_from_slice(payload);
+    frame
+}
+
+/// Verify a v2 MEMNET frame and enforce strict monotonic replay protection (`epoch > *last_verified_epoch`).
+pub fn verify_memnet_frame_monotonic<'a>(
+    mac_key: &[u8; 32],
+    last_verified_epoch: &mut u64,
+    cap_mask: u32,
+    required_cap: u32,
+    frame: &'a [u8],
+) -> Result<(u64, [u8; 32], &'a [u8]), &'static str> {
+    if (cap_mask & required_cap) != required_cap {
+        return Err("MEMNET CapMask capability bit missing for requested operation");
+    }
+    if frame.len() < MEMNET_V2_HEADER_LEN {
+        return Err("MEMNET v2 frame shorter than 72-byte header");
+    }
+    let mut prev_root = [0u8; 32];
+    prev_root.copy_from_slice(&frame[0..32]);
+    let epoch = u64::from_le_bytes([
+        frame[32], frame[33], frame[34], frame[35], frame[36], frame[37], frame[38], frame[39],
+    ]);
+    if epoch <= *last_verified_epoch {
+        return Err("MEMNET monotonic replay floor violation (epoch <= last_verified_epoch)");
+    }
+    let mut frame_mac = [0u8; 32];
+    frame_mac.copy_from_slice(&frame[40..72]);
+    let payload = &frame[72..];
+
+    let mut h = blake3::Hasher::new_keyed(mac_key);
+    h.update(b"8b-is::MEMNET::v2\0");
+    h.update(&prev_root);
+    h.update(&epoch.to_le_bytes());
+    h.update(&cap_mask.to_le_bytes());
+    h.update(payload);
+    let expected_mac: [u8; 32] = h.finalize().into();
+
+    if !constant_time_eq_32(&frame_mac, &expected_mac) {
+        return Err("MEMNET v2 BLAKE3 keyed MAC verification failed");
+    }
+    *last_verified_epoch = epoch;
+    Ok((epoch, prev_root, payload))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -275,23 +375,23 @@ mod tests {
         assert_eq!(root1, root2);
         assert_eq!(phase1, phase2);
         for &band in &phase1 {
-            assert!((0.05..=0.95).contains(&band));
+            assert!((ENTHEAI_MIN_Q16..=ENTHEAI_MAX_Q16).contains(&band));
         }
     }
 
     #[test]
-    fn test_sovereign_profile_vault_isolation_zero_crosstalk() {
+    fn test_sovereign_profile_vault_isolation_zero_crosstalk_and_auth_mac() {
         let (master_key, _) = derive_learning_genesis();
         let ticket_a = CapabilityTicket::issue(
             &master_key,
             "user:alice@8b.is",
-            1730419200,
+            1_730_419_200,
             cap_mask::AYEOS_INFER | cap_mask::READ_DREAM,
         );
         let ticket_b = CapabilityTicket::issue(
             &master_key,
             "user:bob@8b.is",
-            1730419200,
+            1_730_419_200,
             cap_mask::AYEOS_INFER | cap_mask::READ_DREAM,
         );
         assert!(ticket_a.verify(&master_key));
@@ -305,25 +405,27 @@ mod tests {
         let shared_trigram = [101u32, 2048u32, 4099u32];
         let slot_a = vault_a.engram_slot(shared_trigram);
         let slot_b = vault_b.engram_slot(shared_trigram);
-
-        // Orthogonal keyed-hash slot assignment across distinct users
         assert_ne!(slot_a, slot_b);
 
-        // Mutating User A's Engram table produces zero cross-talk in User B's vault
         vault_a.record_engram(shared_trigram, 42);
         assert_eq!(vault_a.lookup_engram(shared_trigram), 42);
         assert_eq!(vault_b.lookup_engram(shared_trigram), 0);
 
-        // Verify XOF encryption roundtrip of engram_state.bin
         let nonce = [7u8; 24];
-        let sealed = vault_a.seal_engram_state(&nonce);
+        let mut sealed = vault_a.seal_engram_state(&nonce);
         let mut restored_a = SovereignProfileVault::from_ticket(&ticket_a);
         assert!(restored_a.unseal_engram_state(&nonce, &sealed));
         assert_eq!(restored_a.lookup_engram(shared_trigram), 42);
+
+        // Tamper bit-flip must fail Encrypt-then-MAC verification before decrypting
+        sealed[0] ^= 0x01;
+        let mut tamper_target = SovereignProfileVault::from_ticket(&ticket_a);
+        assert!(!tamper_target.unseal_engram_state(&nonce, &sealed));
+        assert_eq!(tamper_target.lookup_engram(shared_trigram), 0);
     }
 
     #[test]
-    fn test_memnet_64byte_frame_and_cap_mask() {
+    fn test_memnet_frame_v1_and_v2_monotonic_replay_floor() {
         let (mac_key, _) = derive_learning_genesis();
         let prev_root = [0xAAu8; 32];
         let epoch = 42u64;
@@ -332,13 +434,27 @@ mod tests {
 
         let frame = encode_memnet_frame(&mac_key, &prev_root, epoch, caps, payload);
         assert_eq!(frame.len(), 64 + payload.len());
-
         let (decoded_root, decoded_payload) =
             verify_memnet_frame(&mac_key, epoch, caps, cap_mask::AYEOS_INFER, &frame).unwrap();
         assert_eq!(decoded_root, prev_root);
         assert_eq!(decoded_payload, payload);
-
-        // Missing MUTATE_DREAM bit must be rejected
         assert!(verify_memnet_frame(&mac_key, epoch, caps, cap_mask::MUTATE_DREAM, &frame).is_err());
+
+        // v2 monotonic floor
+        let mut floor = 40u64;
+        let f42 = encode_memnet_frame_v2(&mac_key, &prev_root, 42, caps, payload);
+        let (ep, r2, p2) =
+            verify_memnet_frame_monotonic(&mac_key, &mut floor, caps, cap_mask::AYEOS_INFER, &f42)
+                .unwrap();
+        assert_eq!(ep, 42);
+        assert_eq!(floor, 42);
+        assert_eq!(r2, prev_root);
+        assert_eq!(p2, payload);
+
+        // Replaying epoch 42 must fail
+        assert!(
+            verify_memnet_frame_monotonic(&mac_key, &mut floor, caps, cap_mask::AYEOS_INFER, &f42)
+                .is_err()
+        );
     }
 }

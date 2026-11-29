@@ -15,6 +15,7 @@
 
 #![no_std]
 #![no_main]
+#![deny(clippy::float_arithmetic)]
 
 use core::arch::global_asm;
 use core::panic::PanicInfo;

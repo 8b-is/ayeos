@@ -1,3 +1,6 @@
+#![deny(clippy::float_arithmetic)]
+#![allow(clippy::doc_lazy_continuation, clippy::manual_div_ceil)]
+
 //! `ayeos-golden-probe` — Linux Landlock v3 Read-Only Sandbox + `ayeOS` Golden-Logits Argmax Probe.
 //!
 //! Invoked by `deepsiper_enthea_gate.py` (Gate 3) inside an isolated, detached git worktree:

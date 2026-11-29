@@ -1,3 +1,6 @@
+#![deny(clippy::float_arithmetic)]
+#![allow(clippy::manual_range_contains, clippy::needless_range_loop)]
+
 //! `ayeos-mobile` — "Rust Only All The Way Up" Sovereign Mobile OS, PID 1 `/init` Safe Space,
 //! PhoeniX 768 kHz Sound Engine & 120 Hz Qwave Mobile Screen for the **BLU G75 (`G1170` · `mt6768`)**.
 //!
@@ -104,6 +107,7 @@ fn main() {
 }
 
 /// Load a single `.ko` kernel module file into the running Linux kernel via `SYS_init_module`.
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn load_ko_file(path: &Path) -> bool {
     if let Ok(ko_bytes) = fs::read(path) {
         let rc = unsafe {
@@ -116,6 +120,11 @@ fn load_ko_file(path: &Path) -> bool {
         };
         return rc == 0;
     }
+    false
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+fn load_ko_file(_path: &Path) -> bool {
     false
 }
 
@@ -240,6 +249,7 @@ fn bootstrap_pid1_safe_space() {
     ] {
         let _ = fs::create_dir_all(dir);
     }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     unsafe {
         let _ = libc::mount(
             c"proc".as_ptr(),

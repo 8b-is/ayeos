@@ -1,5 +1,6 @@
 #![no_std]
 #![no_main]
+#![deny(clippy::float_arithmetic)]
 //! `ayeos-uefi-bootloader` — Universal Multi-Arch `#![no_std]` `#![no_main]` PE32+ UEFI PXE OS
 //! & Interactive AyeOS Bare-Metal Kernel (`BOOTX64.EFI` for `x86_64` + `BOOTAA64.EFI` for `aarch64`).
 //!
@@ -16,10 +17,12 @@
 //! Strict Zero-Float Law (`float_count: 0`). Constellation Ink Palette (`#05060a`, `#62e6c9`, `#00f0ff`, `#e8b05c`, `#2ecc71` — zero purple).
 
 use core::arch::asm;
+use core::cell::UnsafeCell;
 use core::ffi::c_void;
 use core::hint::black_box;
 use core::panic::PanicInfo;
 use core::ptr::write_volatile;
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 pub type EfiStatus = usize;
 pub type EfiHandle = *mut c_void;
@@ -131,12 +134,16 @@ pub struct EfiSystemTable {
     pub boot_services: *const EfiBootServices,
 }
 
+#[repr(transparent)]
+struct SyncBuf<T>(UnsafeCell<T>);
+unsafe impl<T> Sync for SyncBuf<T> {}
+
 /// Static 64KB (`65,536` B) C64 Ring-Buffer Trace Log mandated by Stage 03.
-static mut C64_RING_BUFFER: [u8; 65_536] = [0u8; 65_536];
-static mut C64_RING_CURSOR: usize = 0;
+static C64_RING_BUFFER: SyncBuf<[u8; 65_536]> = SyncBuf(UnsafeCell::new([0u8; 65_536]));
+static C64_RING_CURSOR: AtomicUsize = AtomicUsize::new(0);
 
 /// Sealed 79-byte `MEM|8` `WaveInt` state passed at Stage 05.
-static mut SEALED_WAVEINT_79: [u8; 79] = [0u8; 79];
+static SEALED_WAVEINT_79: SyncBuf<[u8; 79]> = SyncBuf(UnsafeCell::new([0u8; 79]));
 
 #[panic_handler]
 fn panic(_info: &PanicInfo) -> ! {
@@ -444,9 +451,10 @@ fn delay_spins(loops: u32) {
 fn run_c64_ring_pass() -> u64 {
     let t0 = read_hw_cycles();
     unsafe {
+        let buf = &mut *C64_RING_BUFFER.0.get();
         let mut idx = 0usize;
         while idx < 65_536 {
-            C64_RING_BUFFER[idx] = C64_RING_BUFFER[idx].wrapping_add((idx & 0xFF) as u8 ^ 0x5A);
+            buf[idx] = buf[idx].wrapping_add((idx & 0xFF) as u8 ^ 0x5A);
             idx += 64;
         }
     }
@@ -456,11 +464,11 @@ fn run_c64_ring_pass() -> u64 {
 fn ring_write_bytes(bytes: &[u8]) {
     serial_mirror_bytes(bytes);
     unsafe {
+        let buf = &mut *C64_RING_BUFFER.0.get();
         let mut i = 0usize;
         while i < bytes.len() {
-            let cur = C64_RING_CURSOR & 0xFFFF;
-            C64_RING_BUFFER[cur] = bytes[i];
-            C64_RING_CURSOR = C64_RING_CURSOR.wrapping_add(1);
+            let cur = C64_RING_CURSOR.fetch_add(1, Ordering::Relaxed) & 0xFFFF;
+            buf[cur] = bytes[i];
             i += 1;
         }
     }
@@ -540,21 +548,26 @@ fn locate_gop_framebuffer(system_table: *mut EfiSystemTable) -> Option<(*mut u32
         return None;
     }
     let fb_base = unsafe { (*mode_ptr).frame_buffer_base };
+    let pixel_format = unsafe { (*info_ptr).pixel_format };
     let w = unsafe { (*info_ptr).horizontal_resolution } as usize;
     let h = unsafe { (*info_ptr).vertical_resolution } as usize;
     let pitch = unsafe { (*info_ptr).pixels_per_scan_line } as usize;
-    if fb_base == 0 || w == 0 || h == 0 || pitch == 0 {
+    // PixelBltOnly (3) has no linear framebuffer mapped
+    if pixel_format == 3 || fb_base == 0 || w == 0 || h == 0 || pitch == 0 {
         return None;
     }
     Some((fb_base as *mut u32, w, h, pitch))
 }
 
 fn gop_fill_rect(base: *mut u32, w: usize, h: usize, pitch: usize, x0: usize, y0: usize, rw: usize, rh: usize, color: u32) {
-    let x_end = (x0 + rw).min(w);
-    let y_end = (y0 + rh).min(h);
+    let x_end = x0.saturating_add(rw).min(w);
+    let y_end = y0.saturating_add(rh).min(h);
     let mut y = y0;
     while y < y_end {
-        let row = unsafe { base.add(y * pitch) };
+        let Some(row_off) = y.checked_mul(pitch) else {
+            break;
+        };
+        let row = unsafe { base.add(row_off) };
         let mut x = x0;
         while x < x_end {
             unsafe { write_volatile(row.add(x), color) };
@@ -1037,7 +1050,7 @@ fn execute_kernel_command(
     } else if str_eq(trimmed, b"status") {
         let now_tsc = read_hw_cycles();
         let uptime_cyc = now_tsc.wrapping_sub(boot_tsc);
-        let cursor = unsafe { C64_RING_CURSOR };
+        let cursor = C64_RING_CURSOR.load(Ordering::Relaxed);
         uefi_set_attr(con_out, 0x0A);
         uefi_print(
             con_out,
@@ -1112,7 +1125,7 @@ fn execute_kernel_command(
         uefi_set_attr(con_out, 0x0F);
         let mut i = 0usize;
         while i < 24 {
-            let b = unsafe { SEALED_WAVEINT_79[i] };
+            let b = unsafe { (*SEALED_WAVEINT_79.0.get())[i] };
             uefi_print_hex_u8(con_out, b);
             uefi_print(con_out, " ");
             i += 1;
@@ -1235,20 +1248,21 @@ pub extern "efiapi" fn efi_main(
 
     // Seal Stage 05 WaveInt [u8; 79]
     let crc = unsafe {
-        SEALED_WAVEINT_79[0] = 2; // MEM|8 v2
-        SEALED_WAVEINT_79[1] = 1; // +1 The Ash (S = max Remembered)
+        let waveint = &mut *SEALED_WAVEINT_79.0.get();
+        waveint[0] = 2; // MEM|8 v2
+        waveint[1] = 1; // +1 The Ash (S = max Remembered)
         let f_bytes = fold.to_le_bytes();
         let t_bytes = tsc_delta.to_le_bytes();
         let s_bytes = snap_bench.out_v2.to_le_bytes();
         let mut i = 0usize;
         while i < 8 {
-            SEALED_WAVEINT_79[2 + i] = f_bytes[i];
-            SEALED_WAVEINT_79[10 + i] = t_bytes[i];
-            SEALED_WAVEINT_79[18 + i] = s_bytes[i];
+            waveint[2 + i] = f_bytes[i];
+            waveint[10 + i] = t_bytes[i];
+            waveint[18 + i] = s_bytes[i];
             i += 1;
         }
-        let c = crc8_waveint(&SEALED_WAVEINT_79[..78]);
-        SEALED_WAVEINT_79[78] = c;
+        let c = crc8_waveint(&waveint[..78]);
+        waveint[78] = c;
         c
     };
 

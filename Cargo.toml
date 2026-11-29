@@ -1,8 +1,8 @@
 [package]
 name = "ayeos"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
-description = "ayeOS — ternary matrix inference daemon. CPU: kernel8 (hearth). GPU: MLX-QUANT (brain). Coord: vaked (capability graph)."
+description = "ayeOS — zero-float ternary matrix inference daemon, diskless Ethernet PXE/TFTP sanctuary, WavePool client, and Gov/Enterprise assurance suite."
 
 [[bin]]
 name = "ayeosd"
@@ -23,6 +23,14 @@ path = "src/bin/ayeos-mobile.rs"
 [[bin]]
 name = "ayeos-sanctuary"
 path = "src/bin/ayeos-sanctuary.rs"
+
+[[bin]]
+name = "ayeos-pool"
+path = "src/bin/ayeos-pool.rs"
+
+[[bin]]
+name = "ayeos-gov-audit"
+path = "src/bin/ayeos-gov-audit.rs"
 
 [dependencies]
 blake3 = { version = "1.8", features = ["pure"] }

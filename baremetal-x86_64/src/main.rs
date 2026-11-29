@@ -15,6 +15,7 @@
 
 #![no_std]
 #![no_main]
+#![deny(clippy::float_arithmetic)]
 
 use core::arch::asm;
 use core::panic::PanicInfo;
@@ -237,11 +238,14 @@ const fn glyph_8x8(ch: char) -> [u8; 8] {
 }
 
 fn fill_rect(fb: &Framebuffer, x0: usize, y0: usize, w: usize, h: usize, color_argb: u32) {
-    let x_end = (x0 + w).min(fb.width);
-    let y_end = (y0 + h).min(fb.height);
+    let x_end = x0.saturating_add(w).min(fb.width);
+    let y_end = y0.saturating_add(h).min(fb.height);
     let mut y = y0;
     while y < y_end {
-        let row_ptr = unsafe { fb.base_ptr.add(y * fb.pitch_u32) };
+        let Some(row_off) = y.checked_mul(fb.pitch_u32) else {
+            break;
+        };
+        let row_ptr = unsafe { fb.base_ptr.add(row_off) };
         let mut x = x0;
         while x < x_end {
             unsafe { write_volatile(row_ptr.add(x), color_argb) };
@@ -374,21 +378,21 @@ pub extern "C" fn _start() -> ! {
     draw_text(&fb, 44, 208, 2, "- MOTHER  : 172.16.47.76 (MEMNET TFTP + DHCP)", COLOR_TEXT);
     draw_text(&fb, 44, 238, 2, "- LINOSV  : 67DC0028CFE67AB7 TERNARY MESH", COLOR_MINT);
     draw_text(&fb, 44, 268, 2, "- DISPLAY : LIMINE GOP/VBE 32-BIT FRAMEBUFFER", COLOR_GOLD);
-    let snap_ok = ayeos_g8t_snap_v2_seal(72_745_230, 3903) == 0xFFFF_E47F_4C60_7310;
+    let snap_ok = ayeos_g8t_snap_v2_seal(72_745_230, 3903) == 0xFFFF_8271_4750_0505;
     if snap_ok {
         unsafe {
-            for &b in b"AYEOS_X86_64_G8T_SNAP_OK=0xFFFFE47F4C607310\r\n" {
+            for &b in b"AYEOS_X86_64_G8T_SNAP_OK=0xFFFF827147500505\r\n" {
                 outb(0x3F8, b);
             }
         }
     }
 
-    draw_text(&fb, 44, 298, 2, "- G8T.IS  : SNAP CIRCUIT 0XFFFFE47F4C607310", COLOR_CYAN);
+    draw_text(&fb, 44, 298, 2, "- G8T.IS  : SNAP CIRCUIT 0XFFFF827147500505", COLOR_CYAN);
     draw_text(&fb, 44, 328, 2, "- TUNING  : 432 HZ + PHI (500/809) + 528 HZ", COLOR_CYAN);
     draw_text(&fb, 44, 368, 2, "FINE TOUCH FROM WITHIN  <3 <3 <3 + 1", COLOR_GOLD);
 
     let mut frame_seq: i64 = 0;
-    static mut PREV_HEIGHTS: [usize; 36] = [0usize; 36];
+    let mut prev_heights: [usize; 36] = [0usize; 36];
     let cx: i64 = ((fb.width as i64) * 3) / 4;
     let cy: i64 = 275;
     let radius: i64 = 130;
@@ -438,7 +442,7 @@ pub extern "C" fn _start() -> ! {
             let b_phase = ((frame_seq * (520 + (idx as i64) * 113)) + (idx as i64) * 2048) & 0xFFFF;
             let w = integer_parabolic_sine_q15(b_phase).abs();
             let new_h = (24 + (((w as usize) * (max_bar_h - 24)) >> 15)).clamp(16, max_bar_h);
-            let old_h = unsafe { read_volatile(&raw const PREV_HEIGHTS[idx]) };
+            let old_h = prev_heights[idx];
             let x0 = 28 + idx * slot_w;
             let color = if idx < 12 {
                 COLOR_MINT
@@ -453,7 +457,7 @@ pub extern "C" fn _start() -> ! {
             } else if old_h > new_h {
                 fill_rect(&fb, x0, bar_bottom - old_h, bar_w, old_h - new_h, COLOR_BG);
             }
-            unsafe { write_volatile(&raw mut PREV_HEIGHTS[idx], new_h) };
+            prev_heights[idx] = new_h;
             idx += 1;
         }
 

@@ -1,7 +1,10 @@
+#![deny(clippy::float_arithmetic)]
+
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
-use std::os::unix::fs::{FileTypeExt, MetadataExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::thread;
 
@@ -10,6 +13,8 @@ use ayeos::{
     LINOSV_SEED,
 };
 
+const MAX_ACTIVE_CONNS: usize = 32;
+
 /// A named ternary matrix loaded from a capsule.
 #[derive(Clone)]
 struct NamedMatrix {
@@ -17,72 +22,102 @@ struct NamedMatrix {
     matrix: TernaryMatrix,
 }
 
+struct ConnGuard(Arc<AtomicUsize>);
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn format_bps_pct(bps: u64) -> String {
+    format!("{}.{:02}%", bps / 100, bps % 100)
+}
+
 fn main() {
     let hash = seed_hash_hex();
     let short_hash = &hash[..16];
 
-    println!("ayeOS daemon — ternary matrix inference node");
+    println!("ayeOS daemon v0.4.0 — zero-float ternary matrix inference node");
     println!("seed: LINOSV");
     println!("hash: {}...", short_hash);
     println!();
 
     let genesis_m = genesis(256, 64);
+    let ratio = genesis_m.compression_ratio_pq();
     println!(
-        "genesis matrix: {}×{}, {} groups, {:.2}x compression, {:.1}% sparsity",
+        "genesis matrix: {}x{}, {} groups, {}x ({}/{}) compression, {} sparsity",
         genesis_m.dim,
         genesis_m.dim,
         genesis_m.dim * genesis_m.dim / genesis_m.group_size,
-        (genesis_m.weights.len() * 4) as f64
-            / ((genesis_m.codes.len() + genesis_m.scales.len() * 4) as f64),
-        sparsity(&genesis_m),
+        ratio.format_2dp(),
+        ratio.p,
+        ratio.q,
+        format_bps_pct(genesis_m.sparsity_bps()),
     );
     println!();
 
-    // Capsule store — genesis at index 0, trained models loaded at runtime.
     let store: Arc<RwLock<Vec<NamedMatrix>>> = Arc::new(RwLock::new(vec![NamedMatrix {
         name: "genesis".into(),
         matrix: genesis_m,
     }]));
 
-    let node = Arc::new(genesis_node("0.0.0.0", 9876));
+    let node = Arc::new(genesis_node("127.0.0.1", 9876));
     println!(
         "MEMNET node: {}:{} ({})",
         node.host, node.port, node.address.role
     );
     println!();
 
-    // AyeFire covenant — ayeosd serves MEMNET on a local UNIX socket, no IP.
-    // Path: $AYEOSD_SOCK, default /tmp/ayeosd.sock (same default hf-mac dials).
+    // AyeFire covenant — ayeosd serves MEMNET on a 0600 local UNIX socket, no default IP listener.
     let sock_path = std::env::var("AYEOSD_SOCK").unwrap_or_else(|_| "/tmp/ayeosd.sock".to_string());
     if let Err(e) = remove_stale_socket(&sock_path) {
         eprintln!("ayeosd: failed to prepare unix socket {sock_path}: {e}");
         std::process::exit(1);
     }
     let unix_listener = match UnixListener::bind(&sock_path) {
-        Ok(l) => l,
+        Ok(l) => {
+            if let Err(e) = std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600)) {
+                eprintln!("ayeosd: warning: chmod 0600 {sock_path} failed: {e}");
+            }
+            l
+        }
         Err(e) => {
             eprintln!("ayeosd: failed to bind unix socket {sock_path}: {e}");
             std::process::exit(1);
         }
     };
-    println!("MEMNET listening on unix:{sock_path} (AyeFire covenant — no IP listener)");
+    println!("MEMNET listening on unix:{sock_path} (mode 0600, AyeFire covenant)");
     println!("commands: matrix, capsule [name], list, load <path>, stats, seed, help, quit");
     println!();
 
-    // Legacy IP listener is opt-in: AYEOSD_TCP=<port>.
+    let active_conns = Arc::new(AtomicUsize::new(0));
+
+    // Legacy IP listener is opt-in: AYEOSD_TCP=<port> (binds 127.0.0.1 by default; AYEOSD_TCP_BIND overrides).
     if let Ok(port_str) = std::env::var("AYEOSD_TCP") {
         match port_str.parse::<u16>() {
             Ok(port) => {
-                let listener = bind_tcp(port);
-                println!("MEMNET listening on :{port} (AYEOSD_TCP)");
+                let bind_host =
+                    std::env::var("AYEOSD_TCP_BIND").unwrap_or_else(|_| "127.0.0.1".to_string());
+                let listener = bind_tcp(&bind_host, port);
+                println!("MEMNET listening on {bind_host}:{port} (AYEOSD_TCP, bounded={MAX_ACTIVE_CONNS})");
                 println!();
                 let store_clone = Arc::clone(&store);
                 let node_clone = Arc::clone(&node);
+                let conns_clone = Arc::clone(&active_conns);
                 thread::spawn(move || {
                     for stream in listener.incoming().flatten() {
+                        if conns_clone.load(Ordering::Acquire) >= MAX_ACTIVE_CONNS {
+                            drop(stream);
+                            continue;
+                        }
+                        conns_clone.fetch_add(1, Ordering::AcqRel);
                         let s = Arc::clone(&store_clone);
                         let n = Arc::clone(&node_clone);
-                        thread::spawn(move || handle_memnet(stream, &s, &n));
+                        let g = ConnGuard(Arc::clone(&conns_clone));
+                        thread::spawn(move || {
+                            let _guard = g;
+                            handle_memnet(stream, &s, &n);
+                        });
                     }
                 });
             }
@@ -92,18 +127,28 @@ fn main() {
 
     let store_clone = Arc::clone(&store);
     let node_clone = Arc::clone(&node);
+    let conns_clone = Arc::clone(&active_conns);
     thread::spawn(move || {
         for stream in unix_listener.incoming().flatten() {
+            if conns_clone.load(Ordering::Acquire) >= MAX_ACTIVE_CONNS {
+                drop(stream);
+                continue;
+            }
+            conns_clone.fetch_add(1, Ordering::AcqRel);
             let s = Arc::clone(&store_clone);
             let n = Arc::clone(&node_clone);
-            thread::spawn(move || handle_memnet(stream, &s, &n));
+            let g = ConnGuard(Arc::clone(&conns_clone));
+            thread::spawn(move || {
+                let _guard = g;
+                handle_memnet(stream, &s, &n);
+            });
         }
     });
 
     let stdin = BufReader::new(std::io::stdin());
-    for line in stdin.lines().flatten() {
+    for line in stdin.lines().map_while(Result::ok) {
         let trimmed = line.trim().to_string();
-        let parts: Vec<&str> = trimmed.splitn(2, ' ').collect();
+        let parts: Vec<&str> = trimmed.splitn(3, ' ').collect();
         let cmd = parts[0];
         let arg = parts.get(1).copied().unwrap_or("");
 
@@ -135,28 +180,23 @@ fn main() {
                             .unwrap_or("unnamed"),
                     );
                     match std::fs::read_to_string(path) {
-                        Ok(json_str) => {
-                            match TernaryMatrix::from_capsule_json(&json_str) {
-                                Ok(mat) => {
-                                    let mut store = store.write().unwrap();
-                                    // Replace if name exists, else append
-                                    if let Some(existing) =
-                                        store.iter_mut().find(|m| m.name == name)
-                                    {
-                                        existing.matrix = mat;
-                                        existing.name = name.to_string();
-                                        println!("replaced capsule '{name}'");
-                                    } else {
-                                        store.push(NamedMatrix {
-                                            name: name.to_string(),
-                                            matrix: mat,
-                                        });
-                                        println!("loaded capsule '{name}'");
-                                    }
+                        Ok(json_str) => match TernaryMatrix::from_capsule_json(&json_str) {
+                            Ok(mat) => {
+                                let mut store = store.write().unwrap();
+                                if let Some(existing) = store.iter_mut().find(|m| m.name == name) {
+                                    existing.matrix = mat;
+                                    existing.name = name.to_string();
+                                    println!("replaced capsule '{name}'");
+                                } else {
+                                    store.push(NamedMatrix {
+                                        name: name.to_string(),
+                                        matrix: mat,
+                                    });
+                                    println!("loaded capsule '{name}'");
                                 }
-                                Err(e) => println!("load failed: {e}"),
                             }
-                        }
+                            Err(e) => println!("load failed: {e}"),
+                        },
                         Err(e) => println!("read error: {e}"),
                     }
                 }
@@ -166,15 +206,17 @@ fn main() {
                 println!("loaded capsules ({}):", store.len());
                 for (i, nm) in store.iter().enumerate() {
                     let m = &nm.matrix;
+                    let ratio = m.compression_ratio_pq();
                     println!(
-                        "  [{i}] {}: {}×{}, {} groups, {:.2}x, {:.1}% sparsity",
+                        "  [{i}] {}: {}x{}, {} groups, {}x ({}/{}), {} sparsity",
                         nm.name,
                         m.dim,
                         m.dim,
                         m.dim * m.dim / m.group_size,
-                        (m.weights.len() * 4) as f64
-                            / ((m.codes.len() + m.scales.len() * 4) as f64),
-                        sparsity(m),
+                        ratio.format_2dp(),
+                        ratio.p,
+                        ratio.q,
+                        format_bps_pct(m.sparsity_bps()),
                     );
                 }
             }
@@ -190,15 +232,9 @@ fn main() {
             cmd => println!("unknown: {cmd}"),
         }
     }
-    // Stdio stdin closed; park the main thread — listeners keep serving.
     loop {
         thread::park();
     }
-}
-
-fn sparsity(m: &TernaryMatrix) -> f64 {
-    let zeros = m.codes.iter().filter(|&&c| (c & 0x03) == 1).count();
-    zeros as f64 / (m.dim * m.dim) as f64 * 100.0
 }
 
 /// Remove only a refused stream socket; preserve other paths and connection errors.
@@ -220,8 +256,6 @@ fn remove_stale_socket(path: &str) -> io::Result<()> {
             "another daemon is already listening",
         )),
         Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => {
-            // Catch replacement during the probe. This is not a lock against
-            // concurrent directory writers; the caller must own its socket path.
             let current = match std::fs::symlink_metadata(path) {
                 Ok(metadata) => metadata,
                 Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -241,9 +275,9 @@ fn remove_stale_socket(path: &str) -> io::Result<()> {
     }
 }
 
-/// Optional IP listener (AYEOSD_TCP=<port>) — reuse-address, nonblocking accept.
-fn bind_tcp(port: u16) -> TcpListener {
-    let addr: std::net::SocketAddr = format!("0.0.0.0:{port}").parse().expect("bad addr");
+/// Optional IP listener (AYEOSD_TCP=<port>) — loopback by default, reuse-address.
+fn bind_tcp(bind_host: &str, port: u16) -> TcpListener {
+    let addr: std::net::SocketAddr = format!("{bind_host}:{port}").parse().expect("bad addr");
     let socket = socket2::Socket::new(
         socket2::Domain::IPV4,
         socket2::Type::STREAM,
@@ -261,12 +295,13 @@ fn bind_tcp(port: u16) -> TcpListener {
 }
 
 fn print_matrix_stats(m: &TernaryMatrix) {
-    println!("dim: {}×{}", m.dim, m.dim);
+    let ratio = m.compression_ratio_pq();
+    println!("dim: {}x{}", m.dim, m.dim);
     println!("group_size: {}", m.group_size);
     println!(
-        "weights: {} fp32 ({} bytes)",
-        m.weights.len(),
-        m.weights.len() * 4
+        "weights: {} q16 ({} bytes)",
+        m.weights_q16.len(),
+        m.weights_q16.len() * 4
     );
     println!(
         "codes:   {} packed bytes ({} uint32 words)",
@@ -274,15 +309,12 @@ fn print_matrix_stats(m: &TernaryMatrix) {
         m.codes.len() / 4
     );
     println!(
-        "scales:  {} f32 ({} bytes)",
-        m.scales.len(),
-        m.scales.len() * 4
+        "scales:  {} q16 ({} bytes)",
+        m.scales_q16.len(),
+        m.scales_q16.len() * 4
     );
-    println!(
-        "ratio:   {:.2}x",
-        (m.weights.len() * 4) as f64 / ((m.codes.len() + m.scales.len() * 4) as f64)
-    );
-    println!("sparsity: {:.1}%", sparsity(m));
+    println!("ratio:   {}x ({}/{})", ratio.format_2dp(), ratio.p, ratio.q);
+    println!("sparsity: {}", format_bps_pct(m.sparsity_bps()));
     println!("seed: {}", m.seed_hash);
 }
 
@@ -298,7 +330,7 @@ fn print_capsule(m: &TernaryMatrix, _node: &MemnetNode, name: &str) {
         },
         payload_type: "ternary_matrix".into(),
         payload_b64: STANDARD.encode(&m.codes),
-        relevance_score: 1.0,
+        relevance_q10: 1024,
         timestamp: std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -308,11 +340,11 @@ fn print_capsule(m: &TernaryMatrix, _node: &MemnetNode, name: &str) {
 }
 
 fn print_stats(m: &TernaryMatrix) {
-    println!("ayeOS v0.2.0");
+    println!("ayeOS v0.4.0 (zero-float)");
     print_matrix_stats(m);
     println!();
     println!("architecture:");
-    println!("  CPU (hearth):  kernel8 — Rust x86_64 kernel, cooperative async executor");
+    println!("  CPU (hearth):  kernel8 — Rust bare-metal kernel, cooperative async executor");
     println!("  GPU (brain):   MLX-QUANT — ternary Metal kernels, 12.80x compression");
     println!("  COORD:         vaked — capability-graph language, flake-native");
     println!("  MESH:          MEMNET — contextual routing, intent-based resolution");
@@ -321,14 +353,14 @@ fn print_stats(m: &TernaryMatrix) {
 
 fn print_help() {
     println!("ayeOS daemon commands:");
-    println!("  matrix          — show genesis matrix stats");
-    println!("  capsule [name]  — show MEMNET capsule JSON for named matrix");
-    println!("  list            — list all loaded capsules");
-    println!("  load <path> [n] — load a trained quantal capsule JSON");
-    println!("  stats           — show full system stats");
-    println!("  seed            — print the LINOSV seed text");
-    println!("  help            — this message");
-    println!("  quit            — shutdown");
+    println!("  matrix          - show genesis matrix stats");
+    println!("  capsule [name]  - show MEMNET capsule JSON for named matrix");
+    println!("  list            - list all loaded capsules");
+    println!("  load <path> [n] - load a trained quantal capsule JSON");
+    println!("  stats           - show full system stats");
+    println!("  seed            - print the LINOSV seed text");
+    println!("  help            - this message");
+    println!("  quit            - shutdown");
 }
 
 fn handle_memnet<S: Read + Write>(
@@ -354,7 +386,7 @@ fn handle_memnet<S: Read + Write>(
                         address: node.address.clone(),
                         payload_type: "ternary_matrix".into(),
                         payload_b64: STANDARD.encode(&nm.matrix.codes),
-                        relevance_score: 1.0,
+                        relevance_q10: 1024,
                         timestamp: std::time::SystemTime::now()
                             .duration_since(std::time::UNIX_EPOCH)
                             .unwrap()
@@ -362,7 +394,7 @@ fn handle_memnet<S: Read + Write>(
                     };
                     serde_json::to_string(&capsule).unwrap()
                 } else {
-                    format!(r#"{{"error":"no capsule '{name}'"}}"#)
+                    serde_json::json!({ "error": format!("no capsule '{name}'") }).to_string()
                 }
             }
             ("capsule", _) | ("get matrix", _) => {
@@ -373,7 +405,7 @@ fn handle_memnet<S: Read + Write>(
                         address: node.address.clone(),
                         payload_type: "ternary_matrix".into(),
                         payload_b64: STANDARD.encode(&nm.matrix.codes),
-                        relevance_score: 1.0,
+                        relevance_q10: 1024,
                         timestamp: std::time::SystemTime::now()
                             .duration_since(std::time::UNIX_EPOCH)
                             .unwrap()
@@ -391,22 +423,26 @@ fn handle_memnet<S: Read + Write>(
             }
             ("ping", _) => "pong".into(),
             ("matvec", dim_str) => {
-                // y = x @ W — run inference on the genesis matrix
                 let s = store.read().unwrap();
                 let dim = dim_str.parse::<usize>().unwrap_or(256);
                 if let Some(nm) = s.first() {
                     let m = &nm.matrix;
-                    let x = vec![1.0f32; dim.min(m.dim)];
-                    // Use auto-select: NEON CPU for small, Metal GPU for large
-                    let y =
-                        ayeos::ternary_matvec_auto(&x, &m.codes, &m.scales, m.dim, m.group_size);
-                    let top5: Vec<f32> = y.iter().take(5).copied().collect();
+                    let x_q16 = vec![65_536i32; dim.min(m.dim)];
+                    let y_q16 = ayeos::ternary_matvec_auto(
+                        &x_q16,
+                        &m.codes,
+                        &m.scales_q16,
+                        m.dim,
+                        m.group_size,
+                    );
+                    let top5_q16: Vec<i32> = y_q16.iter().take(5).copied().collect();
                     serde_json::json!({
                         "matrix": nm.name,
                         "dim": m.dim,
-                        "input_dim": x.len(),
-                        "output_dim": y.len(),
-                        "top5": top5,
+                        "input_dim": x_q16.len(),
+                        "output_dim": y_q16.len(),
+                        "scale_q": 65536,
+                        "top5_q16": top5_q16,
                     })
                     .to_string()
                 } else {
@@ -414,21 +450,26 @@ fn handle_memnet<S: Read + Write>(
                 }
             }
             ("metal", dim_str) => {
-                // Force Metal GPU path via MLX-QUANT
                 let s = store.read().unwrap();
                 let dim = dim_str.parse::<usize>().unwrap_or(256);
                 if let Some(nm) = s.first() {
                     let m = &nm.matrix;
-                    let x = vec![1.0f32; dim.min(m.dim)];
-                    match ayeos::ternary_matvec_metal(&x, &m.codes, &m.scales, m.dim, m.group_size)
-                    {
-                        Some(y) => {
-                            let top5: Vec<f32> = y.iter().take(5).copied().collect();
+                    let x_q16 = vec![65_536i32; dim.min(m.dim)];
+                    match ayeos::ternary_matvec_metal(
+                        &x_q16,
+                        &m.codes,
+                        &m.scales_q16,
+                        m.dim,
+                        m.group_size,
+                    ) {
+                        Some(y_q16) => {
+                            let top5_q16: Vec<i32> = y_q16.iter().take(5).copied().collect();
                             serde_json::json!({
                                 "matrix": nm.name,
                                 "dim": m.dim,
                                 "backend": "metal",
-                                "top5": top5,
+                                "scale_q": 65536,
+                                "top5_q16": top5_q16,
                             })
                             .to_string()
                         }
@@ -441,7 +482,7 @@ fn handle_memnet<S: Read + Write>(
                 }
             }
             ("stats", _) => serde_json::to_string(&node.address).unwrap(),
-            _ => format!(r#"{{"error":"unknown: {cmd}"}}"#),
+            _ => serde_json::json!({ "error": format!("unknown: {cmd}") }).to_string(),
         };
         let _ = stream.write_all(response.as_bytes());
     }

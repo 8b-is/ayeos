@@ -16,15 +16,18 @@
 //!    - Streams **Beast Least-Cost Babbage 3-Addition Cubic Stepper PhoeniX Audio** (`/api/oxicast/stream.wav`
 //!      & `/api/oxicast/stream24.wav`) + **16-byte `.8a` (`8a∞`) UDP Ambilight/Touch Sync** (`:8432` & `:8888`).
 
+#![deny(clippy::float_arithmetic)]
+
 use ayeos::desktop::{build_ayeos_desktop_json, AyeosDesktopState, PresenceLocation};
 use ayeos::memnet_fabric::{
-    build_memnet_fabric_json, detect_local_ipv4, DhcpChannelMode, MemnetFabricBackend,
+    build_memnet_fabric_json, detect_local_ipv4, parse_ipv4_octets, DhcpChannelMode,
+    MemnetFabricBackend,
 };
 use ayeos::oxicast::{
-    build_ayeos_ipxe_script, build_ayeos_oxicast_json, build_pi_eeprom_pxe_enabler_script,
-    build_pi_netboot_cmdline_txt, build_pi_netboot_config_txt, paint_frame_to_hardware_fb0,
-    run_ayeos_sanctuary_daemon, synthesize_live_ayeos_initramfs, AyeosOxicastState,
-    AYEOS_OXICAST_PORT,
+    build_ayeos_ipxe_script, build_ayeos_oxicast_json, build_flash_ayeos_pi4_script,
+    build_pi_eeprom_pxe_enabler_script, build_pi_netboot_cmdline_txt, build_pi_netboot_config_txt,
+    paint_frame_to_hardware_fb0, run_ayeos_sanctuary_daemon_with_config,
+    synthesize_live_ayeos_initramfs, AyeosOxicastState, SanctuaryRunConfig, AYEOS_OXICAST_PORT,
 };
 use ayeos::prng::seed_hash_hex;
 use std::env;
@@ -123,6 +126,23 @@ fn main() {
         return;
     }
 
+    if let Some(pos) = args.iter().position(|a| a == "--flash-pi4-boot-dir") {
+        let dir = args.get(pos + 1).map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/boot/firmware"));
+        let model = fs::read_to_string("/proc/device-tree/model").unwrap_or_default();
+        if model.to_ascii_lowercase().contains("raspberry pi 5") {
+            eprintln!(
+                "[GUARD] Refusing bare-metal BCM2711 kernel8.img flash into {} on Raspberry Pi 5 ({})",
+                dir.display(),
+                model.trim_matches('\0')
+            );
+            std::process::exit(2);
+        }
+        let ip = detect_local_ipv4();
+        let host_port = format!("{}.{}.{}.{}:{AYEOS_OXICAST_PORT}", ip[0], ip[1], ip[2], ip[3]);
+        println!("{}", build_flash_ayeos_pi4_script(&host_port));
+        return;
+    }
+
     let mut peer_mother = extract_cmdline_peer();
     if is_pid1 {
         bootstrap_pid1_diskless_pi(&mut peer_mother);
@@ -134,8 +154,27 @@ fn main() {
         .and_then(|i| args.get(i + 1))
         .and_then(|s| s.parse().ok())
         .unwrap_or(AYEOS_OXICAST_PORT);
+    let proxy_dhcp_only = args.iter().any(|a| a == "--proxy-dhcp-only");
+    let no_fb0 = args.iter().any(|a| a == "--no-fb0");
+    let netboot_dir = args
+        .iter()
+        .position(|a| a == "--netboot-dir")
+        .and_then(|i| args.get(i + 1))
+        .map(PathBuf::from);
+    let mother_ip = args
+        .iter()
+        .position(|a| a == "--mother-ip")
+        .and_then(|i| args.get(i + 1))
+        .and_then(|s| parse_ipv4_octets(s));
 
-    run_ayeos_sanctuary_daemon(port, peer_mother);
+    run_ayeos_sanctuary_daemon_with_config(SanctuaryRunConfig {
+        port,
+        peer_mother,
+        proxy_dhcp_only,
+        netboot_dir,
+        mother_ip,
+        enable_fb0: !no_fb0,
+    });
 }
 
 /// Extract `ayeos.peer=<ip:port>` from `/proc/cmdline` if booted over iPXE / TFTP.
@@ -244,6 +283,7 @@ fn bootstrap_pid1_diskless_pi(peer_mother: &mut Option<String>) {
     for dir in ["/proc", "/sys", "/dev", "/tmp", "/run", "/tmp/ayeos-netboot"] {
         let _ = fs::create_dir_all(dir);
     }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     unsafe {
         let _ = libc::mount(
             c"proc".as_ptr(),
@@ -286,6 +326,8 @@ fn bootstrap_pid1_diskless_pi(peer_mother: &mut Option<String>) {
         }
     });
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn ensure_pid1_dev_nodes() {
     unsafe {
         // Ensure core character devices exist even if devtmpfs was not auto-mounted by kernel
         let _ = libc::mknod(c"/dev/null".as_ptr(), libc::S_IFCHR | 0o666, libc::makedev(1, 3));
@@ -294,6 +336,12 @@ fn bootstrap_pid1_diskless_pi(peer_mother: &mut Option<String>) {
         let _ = libc::mknod(c"/dev/tty1".as_ptr(), libc::S_IFCHR | 0o666, libc::makedev(4, 1));
         let _ = libc::mknod(c"/dev/fb0".as_ptr(), libc::S_IFCHR | 0o666, libc::makedev(29, 0));
     }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+fn ensure_pid1_dev_nodes() {}
+
+    ensure_pid1_dev_nodes();
 
     bring_up_interface("lo", true);
     bring_up_interface("eth0", false);

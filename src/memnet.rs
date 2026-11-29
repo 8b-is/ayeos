@@ -1,14 +1,13 @@
+#![deny(clippy::float_arithmetic)]
+
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 /// MEMNET protocol — contextual routing for distributed ternary matrices & adaptive streams.
 /// Replaces static IP addressing with intent-based resolution (`ayeos_memnet_protocol.md`).
-///
-/// Address = Context (not numerical IPs):
-/// - geo: GPS coordinates or naval grid
-/// - role: e.g., "aircraft.f18.ground_ai" or "matrix.ternary.gpu_node"
-/// - tags: e.g., "radar_diagnostics", "bctl_v3", "cold_start"
-/// - vector: optional hash of active MEM|8 context
+/// Zero floating-point arithmetic (`FP_OPS = 0`): scores and adjustments use Q10 (`1024 = 1.0`).
+pub const MEMNET_UNIT_Q10: i32 = 1024;
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MemnetAddress {
     pub geo: Option<String>,
@@ -60,23 +59,23 @@ pub struct MemnetNode {
     pub alive: bool,
 }
 
-/// A MEMNET capsule — an .m8 knowledge capsule containing a ternary matrix.
+/// A MEMNET capsule — an .m8 knowledge capsule containing a ternary matrix (`relevance_q10` in Q10).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MemnetCapsule {
     pub capsule_id: String,
     pub address: MemnetAddress,
-    pub payload_type: String, // "ternary_matrix", "scale_array", etc.
-    pub payload_b64: String,  // base64-encoded binary
-    pub relevance_score: f32,
+    pub payload_type: String,
+    pub payload_b64: String,
+    pub relevance_q10: u32,
     pub timestamp: u64,
 }
 
-/// Pipe capacity metrics influencing MEMNET adaptive delivery (`ayeos_memnet_protocol.md`).
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+/// Pipe capacity metrics influencing MEMNET adaptive delivery (`loss_bps` = parts per 10,000).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PipeCapacity {
     pub bandwidth_kbps: u32,
     pub jitter_ms: u16,
-    pub loss_rate: f32,
+    pub loss_bps: u16,
 }
 
 impl PipeCapacity {
@@ -84,7 +83,7 @@ impl PipeCapacity {
         Self {
             bandwidth_kbps: 50_000,
             jitter_ms: 4,
-            loss_rate: 0.001,
+            loss_bps: 10, // 0.1%
         }
     }
 
@@ -92,7 +91,7 @@ impl PipeCapacity {
         Self {
             bandwidth_kbps: 1_200,
             jitter_ms: 45,
-            loss_rate: 0.04,
+            loss_bps: 400, // 4%
         }
     }
 
@@ -100,15 +99,21 @@ impl PipeCapacity {
         Self {
             bandwidth_kbps: 64,
             jitter_ms: 180,
-            loss_rate: 0.15,
+            loss_bps: 1_500, // 15%
         }
     }
 
-    pub fn health_score(&self) -> f32 {
-        let bw = (self.bandwidth_kbps as f32 / 10_000.0).min(1.0);
-        let jitter_pen = (self.jitter_ms as f32 / 250.0).min(0.5);
-        let loss_pen = (self.loss_rate * 2.0).min(0.6);
-        (bw * (1.0 - 0.5 * jitter_pen) * (1.0 - loss_pen)).clamp(0.0, 1.0)
+    /// Exact integer pipe health score in `0..=1024` (Q10).
+    pub fn health_score_q10(&self) -> u32 {
+        let bw_q10 = (((self.bandwidth_kbps as u64) * 1024) / 10_000).min(1024);
+        // jitter penalty: 0.5 * min(jitter / 250, 0.5) => min(jitter * 1024 / 250, 512) / 2
+        let jitter_pen_q10 = (((self.jitter_ms as u64) * 1024) / 250).min(512) / 2;
+        // loss penalty: min(loss_bps * 2 * 1024 / 10000, 614)
+        let loss_pen_q10 = (((self.loss_bps as u64) * 2048) / 10_000).min(614);
+        let j_factor = 1024 - jitter_pen_q10;
+        let l_factor = 1024 - loss_pen_q10;
+        let prod = (bw_q10 * j_factor * l_factor) >> 20;
+        prod.min(1024) as u32
     }
 }
 
@@ -120,13 +125,13 @@ pub enum FeedbackSource {
     MissionObjective,
 }
 
-/// Mid-stream priority vote from an end node.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+/// Mid-stream priority vote from an end node (`importance_adjust_q10` in `-1024..=1024`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PriorityFeedback {
     pub stream_id: String,
     pub channel: String,
     pub tile_id: Option<String>,
-    pub importance_adjust: f32,
+    pub importance_adjust_q10: i32,
     pub source: FeedbackSource,
 }
 
@@ -136,7 +141,7 @@ pub struct InterestProfile {
     pub node_address: MemnetAddress,
     pub prioritized_channels: Vec<String>,
     pub deprioritized_channels: Vec<String>,
-    pub adjustments: BTreeMap<String, f32>,
+    pub adjustments_q10: BTreeMap<String, i32>,
 }
 
 impl InterestProfile {
@@ -147,7 +152,7 @@ impl InterestProfile {
             ),
             prioritized_channels: vec!["video.main".into(), "audio.commentary".into()],
             deprioritized_channels: vec!["video.alt_angle".into(), "audio.crowd_noise".into()],
-            adjustments: BTreeMap::new(),
+            adjustments_q10: BTreeMap::new(),
         }
     }
 
@@ -156,10 +161,11 @@ impl InterestProfile {
             Some(tile) => format!("{}#{}", fb.channel, tile),
             None => fb.channel.clone(),
         };
-        let entry = self.adjustments.entry(key).or_insert(0.0);
-        *entry = (*entry + fb.importance_adjust).clamp(-1.0, 1.0);
+        let entry = self.adjustments_q10.entry(key).or_insert(0);
+        *entry = (*entry + fb.importance_adjust_q10).clamp(-1024, 1024);
 
-        if *entry >= 0.15 {
+        if *entry >= 154 {
+            // >= 0.15 in Q10 (154/1024)
             self.deprioritized_channels
                 .retain(|c| !c.eq_ignore_ascii_case(&fb.channel));
             if !self
@@ -173,55 +179,56 @@ impl InterestProfile {
     }
 }
 
-/// A multi-modal stream chunk routed over MEMNET.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+/// A multi-modal stream chunk routed over MEMNET (`importance_q10` in `0..=1024`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StreamChunk {
     pub stream_id: String,
     pub channel: String,
     pub tile_id: Option<String>,
-    pub importance: f32,
+    pub importance_q10: i32,
     pub refinement_layer: u8,
     pub address: MemnetAddress,
     pub summary_fallback: Option<String>,
 }
 
 /// Delivery action decided by a MEMNET router for a `StreamChunk`.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum StreamDelivery {
     DeliverEnhanced {
-        effective_importance: f32,
+        effective_importance_q10: i32,
         context_augmentation: String,
     },
     DeliverFull {
-        effective_importance: f32,
+        effective_importance_q10: i32,
     },
     ContextDecayDropLayer {
-        effective_importance: f32,
+        effective_importance_q10: i32,
         dropped_layer: u8,
     },
     CollapseToSummary {
-        effective_importance: f32,
+        effective_importance_q10: i32,
         summary_capsule: String,
     },
     PrunedByInterest {
-        effective_importance: f32,
+        effective_importance_q10: i32,
         channel: String,
     },
 }
 
-/// Evaluates how a `StreamChunk` should be shaped/delivered given `PipeCapacity` and `InterestProfile`.
+/// Evaluates how a `StreamChunk` should be shaped/delivered given `PipeCapacity` and `InterestProfile`
+/// using exact Q10 integer arithmetic (`1024 = 1/1`).
 pub fn evaluate_stream_delivery(
     chunk: &StreamChunk,
     profile: &InterestProfile,
     pipe: &PipeCapacity,
 ) -> StreamDelivery {
-    let mut eff = chunk.importance;
-    if let Some(&adj) = profile.adjustments.get(&chunk.channel) {
+    let mut eff = chunk.importance_q10;
+    if let Some(&adj) = profile.adjustments_q10.get(&chunk.channel) {
         eff += adj;
     }
     if let Some(ref tile) = chunk.tile_id {
         let key = format!("{}#{}", chunk.channel, tile);
-        if let Some(&adj) = profile.adjustments.get(&key) {
+        if let Some(&adj) = profile.adjustments_q10.get(&key) {
             eff += adj;
         }
     }
@@ -236,25 +243,26 @@ pub fn evaluate_stream_delivery(
         .any(|c| c.eq_ignore_ascii_case(&chunk.channel));
 
     if is_prioritized {
-        eff += 0.15;
+        eff += 154; // +0.15 * 1024
     }
     if is_deprioritized {
-        eff -= 0.45;
+        eff -= 461; // -0.45 * 1024
     }
-    eff = eff.clamp(0.0, 1.0);
+    eff = eff.clamp(0, 1024);
 
-    // Prune deprioritized streams even if bandwidth is plentiful
-    if is_deprioritized && eff < 0.65 {
+    // Prune deprioritized streams even if bandwidth is plentiful (eff < 0.65 -> 666)
+    if is_deprioritized && eff < 666 {
         return StreamDelivery::PrunedByInterest {
-            effective_importance: eff,
+            effective_importance_q10: eff,
             channel: chunk.channel.clone(),
         };
     }
 
-    let health = pipe.health_score();
-    if health < 0.15 && chunk.channel.starts_with("video.") {
+    let health = pipe.health_score_q10();
+    // health < 0.15 (154)
+    if health < 154 && chunk.channel.starts_with("video.") {
         return StreamDelivery::CollapseToSummary {
-            effective_importance: eff,
+            effective_importance_q10: eff,
             summary_capsule: chunk
                 .summary_fallback
                 .clone()
@@ -262,16 +270,18 @@ pub fn evaluate_stream_delivery(
         };
     }
 
-    if health < 0.55 && chunk.refinement_layer > 0 && eff < 0.90 {
+    // health < 0.55 (563), eff < 0.90 (922)
+    if health < 563 && chunk.refinement_layer > 0 && eff < 922 {
         return StreamDelivery::ContextDecayDropLayer {
-            effective_importance: eff,
+            effective_importance_q10: eff,
             dropped_layer: chunk.refinement_layer,
         };
     }
 
-    if eff >= 0.85 {
+    // eff >= 0.85 (870)
+    if eff >= 870 {
         return StreamDelivery::DeliverEnhanced {
-            effective_importance: eff,
+            effective_importance_q10: eff,
             context_augmentation: format!(
                 "m8:enhanced(stream={},tags={})",
                 chunk.stream_id,
@@ -281,7 +291,7 @@ pub fn evaluate_stream_delivery(
     }
 
     StreamDelivery::DeliverFull {
-        effective_importance: eff,
+        effective_importance_q10: eff,
     }
 }
 
@@ -300,35 +310,31 @@ pub fn genesis_node(host: &str, port: u16) -> MemnetNode {
     }
 }
 
-/// Score a capsule's relevance to a node's declared interests.
-pub fn relevance_score(capsule: &MemnetCapsule, node: &MemnetNode) -> f32 {
-    let mut score = 0.0f32;
-    // Geo match
+/// Score a capsule's relevance to a node's declared interests in exact Q10 (`1024 = 1.0`, min `102`).
+pub fn relevance_score_q10(capsule: &MemnetCapsule, node: &MemnetNode) -> u32 {
+    let mut score: u32 = 0;
     if let (Some(cg), Some(ng)) = (&capsule.address.geo, &node.address.geo) {
         if cg.eq_ignore_ascii_case(ng) {
-            score += 1.5;
+            score += 1_536; // 1.5 * 1024
         }
     }
-    // Tag overlap
     for tag in &capsule.address.tags {
         if node.address.tags.contains(tag) {
-            score += 1.0;
+            score += 1_024;
         }
     }
-    // Role match
     if capsule.address.role == node.address.role {
-        score += 2.0;
+        score += 2_048;
     }
-    // Vector similarity (prefix match)
     if let (Some(cv), Some(nv)) = (&capsule.address.vector_hash, &node.address.vector_hash) {
         let prefix_len = cv
             .chars()
             .zip(nv.chars())
             .take_while(|(a, b)| a == b)
-            .count();
-        score += prefix_len as f32 * 0.5;
+            .count() as u32;
+        score += prefix_len * 512;
     }
-    score.max(0.1) // never zero — everything has some relevance
+    score.max(102)
 }
 
 #[cfg(test)]
@@ -355,7 +361,7 @@ mod tests {
             stream_id: "sb_2025_final".into(),
             channel: "video.main".into(),
             tile_id: Some("x08y04".into()),
-            importance: 0.90,
+            importance_q10: 922, // ~0.90
             refinement_layer: 1,
             address: addr.clone(),
             summary_fallback: Some("Bray just scored".into()),
@@ -364,13 +370,12 @@ mod tests {
             stream_id: "sb_2025_final".into(),
             channel: "video.alt_angle".into(),
             tile_id: Some("x12y08".into()),
-            importance: 0.55,
+            importance_q10: 563, // ~0.55
             refinement_layer: 1,
-            address: addr.clone(),
+            address: addr,
             summary_fallback: None,
         };
 
-        // Abundant bandwidth: main video is enhanced, alt_angle is pruned by interest
         assert!(matches!(
             evaluate_stream_delivery(&main_video, &profile, &PipeCapacity::abundant()),
             StreamDelivery::DeliverEnhanced { .. }
@@ -380,12 +385,11 @@ mod tests {
             StreamDelivery::PrunedByInterest { .. }
         ));
 
-        // Mid-stream feedback: favorite player appears on alt_angle tile x12y08
         profile.apply_feedback(&PriorityFeedback {
             stream_id: "sb_2025_final".into(),
             channel: "video.alt_angle".into(),
             tile_id: Some("x12y08".into()),
-            importance_adjust: 0.35,
+            importance_adjust_q10: 358, // ~0.35
             source: FeedbackSource::AiInference,
         });
         assert!(matches!(
@@ -393,11 +397,10 @@ mod tests {
             StreamDelivery::DeliverEnhanced { .. }
         ));
 
-        // Severe constraint: video collapses to signed summary capsule
         assert_eq!(
             evaluate_stream_delivery(&main_video, &profile, &PipeCapacity::severe()),
             StreamDelivery::CollapseToSummary {
-                effective_importance: 1.0,
+                effective_importance_q10: 1024,
                 summary_capsule: "Bray just scored".into(),
             }
         );

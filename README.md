@@ -1,11 +1,22 @@
-# ayeOS · 0.2.0
+# ayeOS · 0.4.0
+
+**Zero-float bare-metal Rust & ternary inference spine (`#![deny(clippy::float_arithmetic)]`). Part of the 8b-is mesh.**
+
+Sovereign priority hierarchy:
+1. **Privacy & Sanctuary** (`0` cloud control plane, `0` PII egress, `0600` IPC sockets, Encrypt-then-MAC `MEM|8` vaults)
+2. **Own Your Hardware + Local-First LLMs + RL Ternary Models** (`AYETLM01`, `MLX-QUANT`, bare-metal `AyeFire`, diskless Pi PXE)
+3. **Open Research & DDC Verification** (`ayeos.com/conformance/`, 4-compiler Ken Thompson DDC)
+4. **Science + Spirituality** (`432 Hz` / `phi = 500/809` / `528 Hz` WavePool + PhoeniX)
+5. **Sustainable Sovereign Revenue** ([Sovereign Enterprise & Gov Solutions](docs/SOVEREIGN_ENTERPRISE_AND_GOV_SOLUTIONS.md))
 
 Phone development: [Phone Studio — readable, evidence-backed diagnostics](docs/PHONE_STUDIO.md),
 [audio tone1 — bounded SGEN / Off evidence](docs/AUDIO_TONE1.md),
-[audio alpha1 — instrumented foundation](docs/AUDIO_ALPHA1.md)
-(bare-metal diagnostics and real Marine reference self-test; handset validation pending).
-
-**Ternary matrix inference daemon. Part of the 8b-is mesh.**
+[audio alpha1 — instrumented foundation](docs/AUDIO_ALPHA1.md).
+New in `0.4.0`:
+- `ayeos-gov-audit` (`--json` / `--markdown`) & [Enterprise/Gov Assurance Matrix](docs/SOVEREIGN_ENTERPRISE_AND_GOV_SOLUTIONS.md)
+- `ayeos-pool` (`--self-test` / `--encode-wav` / `--probe-status`) matching `https://ayeos.com/pool/` zero-float G.711 mu-law + FDTD protocol
+- `ayeos-sanctuary --proxy-dhcp-only` shared-LAN ProxyDHCP (`yiaddr=0.0.0.0`, Option 43 Pi netboot, TFTP `:69`, HTTP `:8432`, `/boot/flash-ayeos-pi4.sh`)
+- `AYE-AUDIT-01..11` remediations (Encrypt-then-MAC engram sealing, v2 monotonic replay floor, integer Q16.16/RationalPq math crate-wide, zero precompiled blobs)
 
 **[GitHub Pages](https://8b-is.github.io/ayeos/)** | [CRATE](https://crates.io/) | [MEMNET](https://github.com/8b-is/8b-public-documents/tree/main/ayeos)
 

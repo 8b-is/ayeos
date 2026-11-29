@@ -11,3 +11,5 @@ target/
 *-dirty.patch
 .st/
 **/.st/
+
+/rust_out

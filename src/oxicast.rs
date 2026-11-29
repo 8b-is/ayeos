@@ -414,6 +414,7 @@ pub fn resolve_netboot_artifact(
             let ip_only = host_with_port.split(':').next().unwrap_or("oxicast.local");
             Some(build_pi_eeprom_pxe_enabler_script(ip_only).into_bytes())
         }
+        "flash-ayeos-pi4.sh" => Some(build_flash_ayeos_pi4_script(host_with_port).into_bytes()),
         "ayeos-initramfs.cpio" | "initramfs.cpio" => {
             Some(synthesize_live_ayeos_initramfs(host_with_port))
         }
@@ -949,7 +950,7 @@ pub fn paint_frame_to_hardware_fb0(state: &AyeosOxicastState) -> bool {
 \x1b[38;5;215m  {}\r\n\r\n\
 \x1b[38;5;254m{}\r\n\r\n\
 \x1b[38;5;86m  Marine S+N+T 36-Band Harmonic Spectrum (432 Hz / phi 500/809):\r\n\
-  \x1b[38;5;141m[{}]\x1b[0m\r\n",
+  \x1b[38;5;51m[{}]\x1b[0m\r\n",
             state.sample_rate_hz,
             state.bit_depth,
             state.preset_name,
@@ -1633,23 +1634,97 @@ pub fn handle_ayeos_oxicast_http(
     }
 }
 
-/// Start the full **AyeOS × OxiCast × PhoeniX Sanctuary & Peer-to-Peer iPXE/TFTP Server**:
-/// 1. Starts the RFC 1350 TFTP server (`UDP :69` or `:6969`) for diskless Raspberry Pi 4 boot.
-/// 2. Starts the 16-byte `.8a` (`8a∞`) UDP telemetry & Ambilight broadcaster (`:8432` & `:8888`).
-/// 3. Starts the `/dev/fb0` hardware HDMI visualizer refresh loop (`paint_frame_to_hardware_fb0`).
-/// 4. Serves HTTP (`:8432/oxicast`, `/api/oxicast/*`, and `/boot/*` iPXE endpoints).
+/// Build a hardware-guarded Ethernet-flash script (`/boot/flash-ayeos-pi4.sh`) for Raspberry Pi 4
+/// (`BCM2711`). Refuses to flash if running on a Raspberry Pi 5 (`BCM2712` / `Raspberry Pi 5`).
+pub fn build_flash_ayeos_pi4_script(host_with_port: &str) -> String {
+    format!(
+        "#!/usr/bin/env bash\n\
+set -euo pipefail\n\
+MODEL=\"$(tr -d '\\0' </proc/device-tree/model 2>/dev/null || echo unknown)\"\n\
+if echo \"$MODEL\" | grep -qi 'Raspberry Pi 5'; then\n\
+  echo \"[GUARD] Refusing bare-metal BCM2711 kernel8.img write onto $MODEL (BCM2712).\" >&2\n\
+  exit 1\n\
+fi\n\
+BOOT_DIR=\"/boot/firmware\"\n\
+[ -d \"$BOOT_DIR\" ] || BOOT_DIR=\"/boot\"\n\
+BACKUP_DIR=\"${{BOOT_DIR}}.ayeos-bak-$(date +%s)\"\n\
+sudo mkdir -p \"$BACKUP_DIR\"\n\
+for f in kernel8.img config.txt cmdline.txt; do\n\
+  [ -f \"$BOOT_DIR/$f\" ] && sudo cp -a \"$BOOT_DIR/$f\" \"$BACKUP_DIR/$f\"\n\
+done\n\
+TMP_DIR=\"$(mktemp -d)\"\n\
+trap 'rm -rf \"$TMP_DIR\"' EXIT\n\
+curl -fsSL \"http://{host_with_port}/boot/kernel8.img\" -o \"$TMP_DIR/kernel8.img\"\n\
+curl -fsSL \"http://{host_with_port}/boot/config.txt\" -o \"$TMP_DIR/config.txt\"\n\
+curl -fsSL \"http://{host_with_port}/boot/cmdline.txt\" -o \"$TMP_DIR/cmdline.txt\"\n\
+sudo install -m 0644 \"$TMP_DIR/kernel8.img\" \"$BOOT_DIR/kernel8.img\"\n\
+sudo install -m 0644 \"$TMP_DIR/config.txt\" \"$BOOT_DIR/config.txt\"\n\
+sudo install -m 0644 \"$TMP_DIR/cmdline.txt\" \"$BOOT_DIR/cmdline.txt\"\n\
+sync\n\
+echo \"[OK] Installed AyeOS bare-metal Pi 4 (BCM2711) image from http://{host_with_port}/boot/ (backup at $BACKUP_DIR).\"\n"
+    )
+}
+
+/// Configuration for `run_ayeos_sanctuary_daemon_with_config`.
+#[derive(Clone, Debug)]
+pub struct SanctuaryRunConfig {
+    pub port: u16,
+    pub peer_mother: Option<String>,
+    pub proxy_dhcp_only: bool,
+    pub netboot_dir: Option<PathBuf>,
+    pub mother_ip: Option<[u8; 4]>,
+    pub enable_fb0: bool,
+}
+
+impl Default for SanctuaryRunConfig {
+    fn default() -> Self {
+        Self {
+            port: AYEOS_OXICAST_PORT,
+            peer_mother: None,
+            proxy_dhcp_only: false,
+            netboot_dir: None,
+            mother_ip: None,
+            enable_fb0: true,
+        }
+    }
+}
+
+/// Start the full **AyeOS × OxiCast × PhoeniX Sanctuary & Peer-to-Peer iPXE/TFTP Server**
+/// using default settings.
 pub fn run_ayeos_sanctuary_daemon(port: u16, peer_mother: Option<String>) {
+    run_ayeos_sanctuary_daemon_with_config(SanctuaryRunConfig {
+        port,
+        peer_mother,
+        ..SanctuaryRunConfig::default()
+    });
+}
+
+/// Start the **AyeOS × OxiCast × PhoeniX Sanctuary & Diskless PXE/TFTP Mother Node**
+/// with explicit ProxyDHCP / netboot / framebuffer options.
+pub fn run_ayeos_sanctuary_daemon_with_config(cfg: SanctuaryRunConfig) {
+    let port = cfg.port;
     let mut initial = AyeosOxicastState::default();
-    if let Some(peer) = peer_mother {
+    if let Some(peer) = cfg.peer_mother {
         initial.peer_mother_host = peer;
     }
+    if let Some(dir) = cfg.netboot_dir {
+        initial.netboot_dir = dir;
+    }
+    let local_ip = cfg.mother_ip.unwrap_or_else(detect_local_ipv4);
+    let mode = if cfg.proxy_dhcp_only {
+        DhcpChannelMode::PureProxyDhcpNoIp
+    } else {
+        DhcpChannelMode::ProxyPxeAndOpportunistic
+    };
+    initial.memnet_fabric = Arc::new(Mutex::new(MemnetFabricBackend::new(local_ip, port, mode)));
     let fabric_arc = Arc::clone(&initial.memnet_fabric);
-    let local_ip = detect_local_ipv4();
     let local_ip_str = format!(
         "{}.{}.{}.{}",
         local_ip[0], local_ip[1], local_ip[2], local_ip[3]
     );
-    let _ = paint_frame_to_hardware_fb0(&initial);
+    if cfg.enable_fb0 {
+        let _ = paint_frame_to_hardware_fb0(&initial);
+    }
 
     let state = Arc::new(Mutex::new(initial));
     let default_host_port = format!("{local_ip_str}:{port}");
@@ -1660,8 +1735,9 @@ pub fn run_ayeos_sanctuary_daemon(port: u16, peer_mother: Option<String>) {
     // 1. Spawn TFTP Netboot server (:69 / :6969) for SD-cardless Raspberry Pi 4 peers
     spawn_ayeos_tftp_server(Arc::clone(&state), default_host_port.clone());
 
-    // 2. Spawn .8a (8a∞) UDP broadcaster + /dev/fb0 HDMI screen refresher
+    // 2. Spawn .8a (8a∞) UDP broadcaster + optional /dev/fb0 HDMI screen refresher
     let state_bg = Arc::clone(&state);
+    let enable_fb0 = cfg.enable_fb0;
     std::thread::spawn(move || {
         let udp = UdpSocket::bind("0.0.0.0:0").ok();
         if let Some(ref s) = udp {
@@ -1677,7 +1753,7 @@ pub fn run_ayeos_sanctuary_daemon(port: u16, peer_mother: Option<String>) {
                     let _ = s.send_to(&pkt, ("255.255.255.255", port));
                     let _ = s.send_to(&pkt, ("255.255.255.255", 8888));
                 }
-                if tick % 4 == 0 {
+                if enable_fb0 && tick % 4 == 0 {
                     let _ = paint_frame_to_hardware_fb0(&guard);
                 }
             }
@@ -1693,10 +1769,11 @@ pub fn run_ayeos_sanctuary_daemon(port: u16, peer_mother: Option<String>) {
         return;
     };
     println!(
-        "🌸 [ayeOS Sanctuary] OxiCast TV + PhoeniX 384kHz + Diskless iPXE Server live on http://{bind_addr}/oxicast"
+        "[ayeOS Sanctuary] OxiCast TV + PhoeniX 384kHz + Diskless iPXE Server live on http://{bind_addr}/oxicast (mother={local_ip_str}, proxy_dhcp_only={})",
+        cfg.proxy_dhcp_only
     );
     println!(
-        "🚀 [ayeOS iPXE Mesh] Chainload URL: http://{bind_addr}/boot/ayeos.ipxe | Initramfs: http://{bind_addr}/boot/ayeos-initramfs.cpio"
+        "[ayeOS iPXE Mesh] Chainload URL: http://{bind_addr}/boot/ayeos.ipxe | Pi4 Flash Script: http://{bind_addr}/boot/flash-ayeos-pi4.sh"
     );
 
     let _ = SystemTime::now().duration_since(UNIX_EPOCH);

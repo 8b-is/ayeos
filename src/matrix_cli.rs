@@ -1,3 +1,5 @@
+#![deny(clippy::float_arithmetic)]
+
 use std::env;
 
 use ayeos::{dequantize, genesis, seed_hash_hex};
@@ -9,60 +11,48 @@ fn main() {
 
     let hash = seed_hash_hex();
     eprintln!("ayeOS matrix — LINOSV seed (SHA-256: {}...)", &hash[..16]);
-    eprintln!(
-        "generating {}×{} matrix, group_size={}...",
-        dim, dim, group_size
-    );
+    eprintln!("generating {}x{} matrix, group_size={}...", dim, dim, group_size);
 
     let m = genesis(dim, group_size);
+    let recovered = dequantize(&m.codes, &m.scales_q16, m.dim, m.group_size);
 
-    let recovered = dequantize(&m.codes, &m.scales, m.dim, m.group_size);
-
-    // Output first 8×8 patch of dequantized values for verification
-    println!("first 8×8 patch of dequantized ternary weights {{-1, 0, +1}}:");
-    for i in 0..8 {
-        for j in 0..8 {
+    println!("first 8x8 patch of dequantized ternary weights {{-1, 0, +1}}:");
+    for i in 0..8.min(m.dim) {
+        for j in 0..8.min(m.dim) {
             let idx = i * m.dim + j;
             let g = idx / group_size;
-            let scale = m.scales[g];
-            let val = recovered[idx] / scale; // normalize by scale
-            print!(
-                "{:>4} ",
-                if val > 0.5 {
-                    "1"
-                } else if val < -0.5 {
-                    "-1"
-                } else {
-                    "0"
-                }
-            );
+            let scale = m.scales_q16[g];
+            let label = if recovered[idx] > scale / 2 {
+                "1"
+            } else if recovered[idx] < -(scale / 2) {
+                "-1"
+            } else {
+                "0"
+            };
+            print!("{:>4} ", label);
         }
         println!();
     }
 
+    let ratio = m.compression_ratio_pq();
+    let bps = m.sparsity_bps();
     println!();
     println!("stats:");
-    println!("  dim:          {}×{}", m.dim, m.dim);
+    println!("  dim:          {}x{}", m.dim, m.dim);
     println!("  group_size:   {}", m.group_size);
     println!(
-        "  weights:      {} fp32 ({} bytes)",
-        m.weights.len(),
-        m.weights.len() * 4
+        "  weights:      {} q16 ({} bytes)",
+        m.weights_q16.len(),
+        m.weights_q16.len() * 4
     );
     println!("  packed:       {} bytes", m.codes.len());
     println!(
-        "  scales:       {} f32 ({} bytes)",
-        m.scales.len(),
-        m.scales.len() * 4
+        "  scales:       {} q16 ({} bytes)",
+        m.scales_q16.len(),
+        m.scales_q16.len() * 4
     );
-    println!(
-        "  ratio:        {:.2}x",
-        (m.weights.len() * 4) as f64 / ((m.codes.len() + m.scales.len() * 4) as f64)
-    );
-    println!(
-        "  sparsity:     {:.1}%",
-        m.codes.iter().filter(|&&c| (c & 0x03) == 1).count() as f64 / (dim * dim) as f64 * 100.0
-    );
+    println!("  ratio:        {}x ({}/{})", ratio.format_2dp(), ratio.p, ratio.q);
+    println!("  sparsity:     {}.{:02}%", bps / 100, bps % 100);
     println!("  seed:         LINOSV");
     println!("  seed_hash:    {}", &hash[..16]);
 }

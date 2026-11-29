@@ -55,6 +55,9 @@ pub enum DhcpChannelMode {
     ProxyPxeAndOpportunistic,
     /// Authoritative DHCP server on a dedicated Ethernet/Wi-Fi channel (assigns IP, mask, router, DNS, iPXE).
     FullAuthoritativeSubnet,
+    /// Pure ProxyDHCP responder (`yiaddr = 0.0.0.0`, no IP-lease options 1/3/6/51) for shared LANs
+    /// where the primary router (e.g. AyeFire) already leases IPv4 addresses cleanly.
+    PureProxyDhcpNoIp,
 }
 
 /// A deterministic DHCP + PXE/iPXE lease backed by a `MemnetNode` and `CapabilityTicket`.
@@ -143,7 +146,7 @@ impl MemnetFabricBackend {
     }
 
     /// Return `true` if the 6-byte MAC address belongs to a known Raspberry Pi OUI
-    /// (`B8:27:EB`, `DC:A6:32`, `E4:5F:01`, `D8:3A:DD`, `2C:CF:67`).
+    /// (`B8:27:EB`, `DC:A6:32`, `E4:5F:01`, `D8:3A:DD`, `2C:CF:67`, `28:CD:C1`).
     #[inline]
     pub const fn is_raspberry_pi_mac(mac: &[u8; 6]) -> bool {
         matches!(
@@ -153,6 +156,7 @@ impl MemnetFabricBackend {
                 | (0xE4, 0x5F, 0x01)
                 | (0xD8, 0x3A, 0xDD)
                 | (0x2C, 0xCF, 0x67)
+                | (0x28, 0xCD, 0xC1)
         )
     }
 
@@ -650,10 +654,11 @@ pub fn build_memnet_dhcp_reply(
         || req.vendor_class.contains("HTTPClient")
         || req.arch_type.is_some();
 
-    // In ProxyPxeAndOpportunistic mode on a shared LAN, if the client is NOT a PXE/iPXE/Pi netboot
-    // client and we are not in FullAuthoritativeSubnet mode, let the home router handle generic phones/laptops.
-    if backend.dhcp_mode == DhcpChannelMode::ProxyPxeAndOpportunistic
-        && !lease.is_ipxe
+    // In shared-LAN modes (`ProxyPxeAndOpportunistic` or `PureProxyDhcpNoIp`), let the gateway handle generic clients.
+    if matches!(
+        backend.dhcp_mode,
+        DhcpChannelMode::ProxyPxeAndOpportunistic | DhcpChannelMode::PureProxyDhcpNoIp
+    ) && !lease.is_ipxe
         && !lease.is_raspberry_pi
         && !is_pxe_client
     {
@@ -675,10 +680,12 @@ pub fn build_memnet_dhcp_reply(
     pkt[10..12].copy_from_slice(&req.flags);
     pkt[12..16].copy_from_slice(&req.ciaddr);
 
-    // Always assign a valid deterministic subnet IP (`172.16.47.80..124`) in `yiaddr`
-    // for every PXE / UEFI PXE / Raspberry Pi / iPXE client so diskless x86_64 and ARM64
-    // machines always receive both an IP lease and the TFTP bootfile in one atomic offer!
-    let yiaddr = lease.assigned_ip;
+    // PureProxyDhcpNoIp never hands out an IPv4 lease (`yiaddr = 0.0.0.0`), avoiding router conflicts.
+    let yiaddr = if backend.dhcp_mode == DhcpChannelMode::PureProxyDhcpNoIp {
+        [0u8, 0, 0, 0]
+    } else {
+        lease.assigned_ip
+    };
     pkt[16..20].copy_from_slice(&yiaddr);
     // siaddr (Next-Server / TFTP Mother Node IP)
     pkt[20..24].copy_from_slice(&backend.mother_ip);
@@ -704,27 +711,29 @@ pub fn build_memnet_dhcp_reply(
     // Option 54: Server Identifier (mother_ip)
     pkt.extend_from_slice(&[54, 4]);
     pkt.extend_from_slice(&backend.mother_ip);
-    // Option 51: IP Address Lease Time (86400s = 24 hours)
-    pkt.extend_from_slice(&[51, 4]);
-    pkt.extend_from_slice(&86_400u32.to_be_bytes());
-    // Option 1: Subnet Mask
-    pkt.extend_from_slice(&[1, 4]);
-    pkt.extend_from_slice(&backend.subnet_mask);
-    // Option 3: Router / Gateway (`172.16.47.67` on the `172.16.47.0/25` LAN)
-    let router_ip = if backend.mother_ip[0..3] == [172, 16, 47] {
-        [172, 16, 47, 67]
-    } else {
-        backend.mother_ip
-    };
-    pkt.extend_from_slice(&[3, 4]);
-    pkt.extend_from_slice(&router_ip);
-    // Option 6: DNS Server (this AyeOS MEMNET DNS resolver!)
-    pkt.extend_from_slice(&[6, 4]);
-    pkt.extend_from_slice(&backend.mother_ip);
-    // Option 15: Domain Name ("ayeos.memnet")
-    let domain = b"ayeos.memnet";
-    pkt.extend_from_slice(&[15, domain.len() as u8]);
-    pkt.extend_from_slice(domain);
+    if backend.dhcp_mode != DhcpChannelMode::PureProxyDhcpNoIp {
+        // Option 51: IP Address Lease Time (86400s = 24 hours)
+        pkt.extend_from_slice(&[51, 4]);
+        pkt.extend_from_slice(&86_400u32.to_be_bytes());
+        // Option 1: Subnet Mask
+        pkt.extend_from_slice(&[1, 4]);
+        pkt.extend_from_slice(&backend.subnet_mask);
+        // Option 3: Router / Gateway (`172.16.47.67` on the `172.16.47.0/25` LAN)
+        let router_ip = if backend.mother_ip[0..3] == [172, 16, 47] {
+            [172, 16, 47, 67]
+        } else {
+            backend.mother_ip
+        };
+        pkt.extend_from_slice(&[3, 4]);
+        pkt.extend_from_slice(&router_ip);
+        // Option 6: DNS Server (this AyeOS MEMNET DNS resolver!)
+        pkt.extend_from_slice(&[6, 4]);
+        pkt.extend_from_slice(&backend.mother_ip);
+        // Option 15: Domain Name ("ayeos.memnet")
+        let domain = b"ayeos.memnet";
+        pkt.extend_from_slice(&[15, domain.len() as u8]);
+        pkt.extend_from_slice(domain);
+    }
 
     // Option 66: TFTP Server Name
     let mother_ip_str = format!(
@@ -935,14 +944,15 @@ pub fn spawn_memnet_dns_and_dhcp_daemons(backend: Arc<Mutex<MemnetFabricBackend>
 
                 if let Some(pkt) = reply {
                     let yi = &pkt[16..20];
+                    let si = &pkt[20..24];
                     let bootf_end = pkt[108..236]
                         .iter()
                         .position(|&b| b == 0)
                         .unwrap_or(128);
                     let bootf = String::from_utf8_lossy(&pkt[108..108 + bootf_end]);
                     println!(
-                        "   -> [DHCP REPLY] yiaddr={}.{}.{}.{} siaddr=172.16.47.76 bootfile='{bootf}' (port={port})",
-                        yi[0], yi[1], yi[2], yi[3]
+                        "   -> [DHCP REPLY] yiaddr={}.{}.{}.{} siaddr={}.{}.{}.{} bootfile='{bootf}' (port={port})",
+                        yi[0], yi[1], yi[2], yi[3], si[0], si[1], si[2], si[3]
                     );
                     if peer.ip().is_unspecified() || port == 67 {
                         let _ = sock.send_to(&pkt, ("255.255.255.255", 68));
@@ -1215,5 +1225,33 @@ mod tests {
         let file_http = String::from_utf8_lossy(&offer_http[108..108 + expected_url.len()]);
         assert_eq!(file_http, expected_url);
         assert!(String::from_utf8_lossy(&offer_http[240..]).contains("HTTPClient"));
+    }
+
+    #[test]
+    fn pure_proxy_dhcp_no_ip_returns_zero_yiaddr_with_option43_for_pi4() {
+        let mut backend = MemnetFabricBackend::new(
+            [172, 16, 47, 47],
+            8432,
+            DhcpChannelMode::PureProxyDhcpNoIp,
+        );
+
+        let mut discover = vec![0u8; 240];
+        discover[0] = 1;
+        discover[1] = 1;
+        discover[2] = 6;
+        discover[4..8].copy_from_slice(&0x5566_7788u32.to_be_bytes());
+        discover[28..34].copy_from_slice(&[0xDC, 0xA6, 0x32, 0xAA, 0xBB, 0xCC]);
+        discover[236..240].copy_from_slice(&DHCP_MAGIC_COOKIE);
+        discover.extend_from_slice(&[53, 1, DHCP_DISCOVER]);
+        let vci = b"PXEClient:Arch:00000:UNDI:002001";
+        discover.extend_from_slice(&[60, vci.len() as u8]);
+        discover.extend_from_slice(vci);
+        discover.push(255);
+
+        let parsed = parse_dhcp_packet(&discover).expect("valid Pi PXE DISCOVER");
+        let offer = build_memnet_dhcp_reply(&parsed, &mut backend).expect("ProxyDHCP OFFER");
+        assert_eq!(&offer[16..20], &[0, 0, 0, 0]); // yiaddr must stay 0.0.0.0
+        assert_eq!(&offer[20..24], &[172, 16, 47, 47]); // siaddr = Mother Node
+        assert!(String::from_utf8_lossy(&offer[240..]).contains("Raspberry Pi Boot"));
     }
 }
