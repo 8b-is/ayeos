@@ -25,9 +25,11 @@ pub mod quant;
 pub mod uefi_bootloader;
 
 pub use genesis::{
-    cap_mask, derive_learning_genesis, encode_memnet_frame, encode_memnet_frame_v2,
-    verify_memnet_frame, verify_memnet_frame_monotonic, CapabilityTicket, SovereignProfileVault,
-    ENTROPY_TRACK, ENTROPY_URI, LEARNING_AXIOM, MEMNET_HEADER_LEN, MEMNET_V2_HEADER_LEN,
+    cap_mask, default_master_key_path, derive_learning_genesis, encode_memnet_frame,
+    encode_memnet_frame_v2, generate_csprng_key_32, load_or_create_master_key,
+    load_or_create_master_key_at, verify_memnet_frame, verify_memnet_frame_monotonic,
+    CapabilityTicket, SovereignProfileVault, ENTROPY_TRACK, ENTROPY_URI, LEARNING_AXIOM,
+    MEMNET_HEADER_LEN, MEMNET_V2_HEADER_LEN,
 };
 
 pub use gov_defense::{

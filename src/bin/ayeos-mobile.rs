@@ -23,16 +23,46 @@ use ayeos::boot_mt6768::{
     build_android_boot_v4_image, build_avb0_disabled_vbmeta_image, build_cpio_newc_initramfs,
     select_vow_vad_duty_q15, synthesize_aarch64_mt6768_kernel_image, BLU_G75_BOOT_KO_SEQUENCE,
 };
+use ayeos::genesis::generate_csprng_key_32;
+use ayeos::oxicast::{
+    is_same_origin_post_allowed, sanitize_host_header, verify_oxicast_session_auth,
+};
 use ayeos::phoenix_audio::{synthesize_on_device_phoenix_chord, MobilePhoenixPreset};
 use ayeos::prng::{seed_hash_hex, LINOSV_SEED};
 use std::env;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream, UdpSocket};
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+const MAX_MOBILE_CONNS: usize = 32;
+const MAX_SILENT_THOUGHTS: usize = 128;
+
+struct MobileConnGuard(Arc<AtomicUsize>);
+impl Drop for MobileConnGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn try_acquire_mobile_slot(counter: &Arc<AtomicUsize>) -> Option<MobileConnGuard> {
+    counter
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+            if cur < MAX_MOBILE_CONNS {
+                Some(cur + 1)
+            } else {
+                None
+            }
+        })
+        .ok()
+        .map(|_| MobileConnGuard(Arc::clone(counter)))
+}
 
 struct MobileState {
     silent_thoughts: Vec<(u64, String, String, String)>,
@@ -41,6 +71,93 @@ struct MobileState {
     mesh_pulses_sent: u64,
     phoenix_syntheses: u64,
     vow_override_q15: Option<u16>,
+    session_token: String,
+}
+
+fn default_mobile_bind_host() -> String {
+    env::var("AYEOS_MOBILE_BIND")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "127.0.0.1".to_string())
+}
+
+fn generate_mobile_session_token() -> String {
+    if let Ok(tok) = env::var("AYEOS_MOBILE_TOKEN") {
+        let trimmed = tok.trim();
+        if trimmed.len() >= 32
+            && trimmed
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return trimmed.to_string();
+        }
+    }
+    let key = generate_csprng_key_32().expect("OS CSPRNG unavailable for ayeos-mobile token");
+    hex::encode(key)
+}
+
+/// Resolve a private user-owned directory for PhoeniX audio synthesis (never `/tmp/phoenix_sound`).
+fn phoenix_sound_dir() -> PathBuf {
+    if let Ok(explicit) = env::var("AYEOS_PHOENIX_DIR") {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    if Path::new("/data/local/tmp").is_dir() {
+        return PathBuf::from("/data/local/tmp/phoenix_sound");
+    }
+    if let Ok(xdg_cache) = env::var("XDG_CACHE_HOME") {
+        let trimmed = xdg_cache.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed).join("ayeos").join("phoenix_sound");
+        }
+    }
+    if let Ok(home) = env::var("HOME") {
+        let trimmed = home.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed)
+                .join(".cache")
+                .join("ayeos")
+                .join("phoenix_sound");
+        }
+    }
+    if let Ok(xdg_rt) = env::var("XDG_RUNTIME_DIR") {
+        let trimmed = xdg_rt.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed).join("ayeos").join("phoenix_sound");
+        }
+    }
+    PathBuf::from("/run/ayeos/phoenix_sound")
+}
+
+/// Create and enforce `0o700` permissions on a private directory, refusing symlinks.
+fn ensure_private_phoenix_dir(dir: &Path) -> std::io::Result<()> {
+    match fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "Refusing symlink or non-directory phoenix_sound path",
+                ));
+            }
+            #[cfg(unix)]
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let mut builder = fs::DirBuilder::new();
+            builder.recursive(true);
+            #[cfg(unix)]
+            builder.mode(0o700);
+            builder.create(dir)?;
+            #[cfg(unix)]
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+            Ok(())
+        }
+        Err(e) => Err(e),
+    }
 }
 
 fn now_secs() -> u64 {
@@ -77,6 +194,7 @@ fn main() {
             mesh_pulses_sent: 1,
             phoenix_syntheses: 1,
             vow_override_q15: None,
+            session_token: String::new(),
         };
         println!("{}", probe_live_status_json(&state));
         return;
@@ -97,10 +215,17 @@ fn main() {
         .and_then(|i| args.get(i + 1))
         .and_then(|s| s.parse().ok())
         .unwrap_or(7878);
+    let bind_host = args
+        .iter()
+        .position(|a| a == "--bind")
+        .and_then(|i| args.get(i + 1))
+        .cloned()
+        .unwrap_or_else(default_mobile_bind_host);
 
     loop {
-        let _ = std::panic::catch_unwind(|| {
-            run_mobile_daemon(port);
+        let host_clone = bind_host.clone();
+        let _ = std::panic::catch_unwind(move || {
+            run_mobile_daemon(&host_clone, port);
         });
         std::thread::sleep(std::time::Duration::from_secs(2));
     }
@@ -470,9 +595,11 @@ fn probe_live_status_json(state: &MobileState) -> String {
     let kernel_ver = read_trimmed("/proc/version", "Linux 6_6_118-android15-8-mt6768")
         .replace('.', "_");
 
-    // Count PhoeniX'd tracks on device (`/data/local/tmp/phoenix_sound` or `/tmp/phoenix_sound`)
+    // Count PhoeniX'd tracks on device in private user dir (never world-writable /tmp/phoenix_sound)
     let mut phoenix_tracks: Vec<String> = Vec::new();
-    for dir in ["/data/local/tmp/phoenix_sound", "/sdcard/Music/PhoeniX", "/tmp/phoenix_sound"] {
+    let user_phoenix_dir = phoenix_sound_dir();
+    let search_dirs = [user_phoenix_dir, PathBuf::from("/sdcard/Music/PhoeniX")];
+    for dir in &search_dirs {
         if let Ok(entries) = fs::read_dir(dir) {
             for e in entries.flatten() {
                 if let Some(name) = e.file_name().to_str() {
@@ -599,22 +726,38 @@ fn broadcast_esp32_memnet_capsule(seq: u32) -> String {
     format!("0x{:08x}", fnv)
 }
 
-fn find_phoenix_file(name: &str) -> Option<PathBuf> {
-    let clean: String = name
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-        .collect();
-    for dir in [
-        "/data/local/tmp/phoenix_sound",
-        "/sdcard/Music/PhoeniX",
-        "/tmp/phoenix_sound",
-    ] {
-        let candidate = Path::new(dir).join(&clean);
-        if candidate.is_file() {
-            return Some(candidate);
+fn find_phoenix_file_in_dirs(name: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
+    if name.is_empty()
+        || name.len() > 128
+        || name.starts_with('.')
+        || name.contains("..")
+        || name.contains('/')
+        || name.contains('\\')
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        || !(name.ends_with(".phoenix.wav") || name.ends_with(".8a"))
+    {
+        return None;
+    }
+    for dir in dirs {
+        let Ok(canon_dir) = fs::canonicalize(dir) else {
+            continue;
+        };
+        let candidate = canon_dir.join(name);
+        let Ok(canon_target) = fs::canonicalize(&candidate) else {
+            continue;
+        };
+        if canon_target.starts_with(&canon_dir) && canon_target.is_file() {
+            return Some(canon_target);
         }
     }
     None
+}
+
+fn find_phoenix_file(name: &str) -> Option<PathBuf> {
+    let dirs = [phoenix_sound_dir(), PathBuf::from("/sdcard/Music/PhoeniX")];
+    find_phoenix_file_in_dirs(name, &dirs)
 }
 
 /// Trigger native speaker playback on the BLU G75 (or Linux workstation) when a PhoeniX track is selected.
@@ -639,15 +782,16 @@ fn trigger_native_speaker_playback(wav_path: &Path) {
     }
 }
 
-fn run_mobile_daemon(port: u16) {
-    let listener = TcpListener::bind(("0.0.0.0", port))
-        .or_else(|_| TcpListener::bind(("127.0.0.1", port)))
+fn run_mobile_daemon(bind_host: &str, port: u16) {
+    let bind_addr = format!("{bind_host}:{port}");
+    let listener = TcpListener::bind(&bind_addr)
         .expect("Failed to bind ayeos-mobile TCP listener");
 
     println!(
-        "🦀🐦‍🔥 [AYEOS-MOBILE SOVEREIGN DAEMON] Listening on http://127.0.0.1:{port} (BLU G75 · mt6768 · 120Hz Qwave × PhoeniX)"
+        "🦀🐦‍🔥 [AYEOS-MOBILE SOVEREIGN DAEMON] Listening on http://{bind_addr} (BLU G75 · mt6768 · 120Hz Qwave × PhoeniX · max_conns={MAX_MOBILE_CONNS})"
     );
 
+    let session_token = generate_mobile_session_token();
     let state = Arc::new(Mutex::new(MobileState {
         silent_thoughts: vec![(
             now_secs(),
@@ -660,27 +804,90 @@ fn run_mobile_daemon(port: u16) {
         mesh_pulses_sent: 1,
         phoenix_syntheses: 1,
         vow_override_q15: None,
+        session_token,
     }));
 
-    for stream in listener.incoming().flatten() {
+    let default_host_port = format!("{bind_host}:{port}");
+    let active_conns = Arc::new(AtomicUsize::new(0));
+    for mut stream in listener.incoming().flatten() {
+        let Some(slot_guard) = try_acquire_mobile_slot(&active_conns) else {
+            send_response(
+                &mut stream,
+                "503 Service Unavailable",
+                "application/json",
+                b"{\"ok\":false,\"error\":\"too_busy\"}",
+            );
+            continue;
+        };
         let st = Arc::clone(&state);
+        let hp = default_host_port.clone();
         std::thread::spawn(move || {
-            handle_http_client(stream, st);
+            let _slot = slot_guard;
+            handle_http_client(stream, st, &hp);
         });
     }
 }
 
-fn handle_http_client(mut stream: TcpStream, state: Arc<Mutex<MobileState>>) {
+fn check_mutating_auth(
+    stream: &mut TcpStream,
+    req: &str,
+    host_header: &str,
+    expected_token: &str,
+) -> bool {
+    if !is_same_origin_post_allowed(req, host_header) {
+        send_response(
+            stream,
+            "403 Forbidden",
+            "application/json",
+            b"{\"ok\":false,\"error\":\"cross_origin_csrf_blocked\"}",
+        );
+        return false;
+    }
+    if !verify_oxicast_session_auth(req, expected_token) {
+        send_response(
+            stream,
+            "401 Unauthorized",
+            "application/json",
+            b"{\"ok\":false,\"error\":\"session_bearer_token_required\"}",
+        );
+        return false;
+    }
+    true
+}
+
+fn handle_http_client(
+    mut stream: TcpStream,
+    state: Arc<Mutex<MobileState>>,
+    default_host_port: &str,
+) {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
     let mut buf = [0u8; 8192];
     let n = match stream.read(&mut buf) {
         Ok(n) if n > 0 => n,
         _ => return,
     };
     let req = String::from_utf8_lossy(&buf[..n]);
-    let first_line = req.lines().next().unwrap_or("");
+    let mut lines = req.lines();
+    let first_line = lines.next().unwrap_or("");
     let mut parts = first_line.split_whitespace();
     let method = parts.next().unwrap_or("GET");
-    let path = parts.next().unwrap_or("/");
+    let raw_path = parts.next().unwrap_or("/");
+    let path = raw_path.split('?').next().unwrap_or("/");
+
+    let mut host_header = sanitize_host_header(default_host_port, "127.0.0.1:7878");
+    for line in lines {
+        if line.trim().is_empty() {
+            break;
+        }
+        if let Some(rest) = line
+            .strip_prefix("Host:")
+            .or_else(|| line.strip_prefix("host:"))
+        {
+            host_header = sanitize_host_header(rest, &host_header);
+            break;
+        }
+    }
 
     let body_str = req
         .split("\r\n\r\n")
@@ -689,40 +896,55 @@ fn handle_http_client(mut stream: TcpStream, state: Arc<Mutex<MobileState>>) {
         .trim()
         .to_string();
 
-    if path == "/api/status" {
+    let session_token = state
+        .lock()
+        .map(|g| g.session_token.clone())
+        .unwrap_or_default();
+
+    if method == "GET" && path == "/api/status" {
         let json = {
-            let guard = state.lock().unwrap();
+            let Ok(guard) = state.lock() else { return };
             probe_live_status_json(&guard)
         };
         send_response(&mut stream, "200 OK", "application/json", json.as_bytes());
         return;
     }
 
-    if path == "/api/bench" {
+    if method == "GET" && path == "/api/bench" {
         let json = run_mem8_pq_phoenix_arm64_bench();
         send_response(&mut stream, "200 OK", "application/json", json.as_bytes());
         return;
     }
 
-    if path.starts_with("/api/phoenix/synth") {
-        let hz: u32 = path
+    if path == "/api/phoenix/synth" {
+        if method != "POST" {
+            send_response(
+                &mut stream,
+                "405 Method Not Allowed",
+                "application/json",
+                b"{\"ok\":false,\"error\":\"post_required\"}",
+            );
+            return;
+        }
+        if !check_mutating_auth(&mut stream, &req, &host_header, &session_token) {
+            return;
+        }
+        let hz: u32 = raw_path
             .split("hz=")
             .nth(1)
             .and_then(|s| s.split('&').next())
             .and_then(|s| s.parse().ok())
-            .unwrap_or(432);
+            .unwrap_or(432)
+            .clamp(20, 20_000);
         let preset = MobilePhoenixPreset::default();
         let (wav_bytes, eight_a_bytes, _hash) =
             synthesize_on_device_phoenix_chord(hz, 1800, &preset);
 
-        let out_dir = if Path::new("/data/local/tmp").is_dir() {
-            PathBuf::from("/data/local/tmp/phoenix_sound")
-        } else {
-            PathBuf::from("/tmp/phoenix_sound")
-        };
-        let _ = fs::create_dir_all(&out_dir);
-        let _ = fs::write(out_dir.join(format!("live_{hz}hz.phoenix.wav")), &wav_bytes);
-        let _ = fs::write(out_dir.join(format!("live_{hz}hz.8a")), &eight_a_bytes);
+        let out_dir = phoenix_sound_dir();
+        if ensure_private_phoenix_dir(&out_dir).is_ok() {
+            let _ = fs::write(out_dir.join(format!("live_{hz}hz.phoenix.wav")), &wav_bytes);
+            let _ = fs::write(out_dir.join(format!("live_{hz}hz.8a")), &eight_a_bytes);
+        }
 
         if let Ok(mut g) = state.lock() {
             g.phoenix_syntheses += 1;
@@ -732,6 +954,15 @@ fn handle_http_client(mut stream: TcpStream, state: Arc<Mutex<MobileState>>) {
     }
 
     if let Some(track_name) = path.strip_prefix("/api/phoenix/track/") {
+        if !verify_oxicast_session_auth(&req, &session_token) {
+            send_response(
+                &mut stream,
+                "401 Unauthorized",
+                "application/json",
+                b"{\"ok\":false,\"error\":\"session_bearer_token_required\"}",
+            );
+            return;
+        }
         if let Some(file_path) = find_phoenix_file(track_name) {
             if let Ok(bytes) = fs::read(&file_path) {
                 trigger_native_speaker_playback(&file_path);
@@ -748,11 +979,17 @@ fn handle_http_client(mut stream: TcpStream, state: Arc<Mutex<MobileState>>) {
         return;
     }
 
+    if method == "POST"
+        && !check_mutating_auth(&mut stream, &req, &host_header, &session_token)
+    {
+        return;
+    }
+
     if method == "POST" && path == "/api/keyboard" {
         let thought = if body_str.is_empty() {
             "Silent pulse from BLU G75".to_string()
         } else {
-            body_str
+            body_str.chars().take(512).collect()
         };
         let seal = seed_hash_hex();
         let reply = format!(
@@ -761,7 +998,10 @@ fn handle_http_client(mut stream: TcpStream, state: Arc<Mutex<MobileState>>) {
             &seal[..10]
         );
         let json = {
-            let mut g = state.lock().unwrap();
+            let Ok(mut g) = state.lock() else { return };
+            if g.silent_thoughts.len() >= MAX_SILENT_THOUGHTS {
+                g.silent_thoughts.remove(0);
+            }
             g.silent_thoughts.push((now_secs(), thought, reply, seal));
             probe_live_status_json(&g)
         };
@@ -779,7 +1019,7 @@ fn handle_http_client(mut stream: TcpStream, state: Arc<Mutex<MobileState>>) {
             _ => None,
         };
         let json = {
-            let mut g = state.lock().unwrap();
+            let Ok(mut g) = state.lock() else { return };
             g.vow_override_q15 = reg;
             probe_live_status_json(&g)
         };
@@ -789,7 +1029,7 @@ fn handle_http_client(mut stream: TcpStream, state: Arc<Mutex<MobileState>>) {
 
     if method == "POST" && path == "/api/nfc/suica" {
         let json = {
-            let mut g = state.lock().unwrap();
+            let Ok(mut g) = state.lock() else { return };
             if body_str == "topup" {
                 g.suica_balance_jpy += 1000;
                 g.suica_last_tap =
@@ -809,10 +1049,13 @@ fn handle_http_client(mut stream: TcpStream, state: Arc<Mutex<MobileState>>) {
 
     if method == "POST" && path == "/api/mesh/pulse" {
         let json = {
-            let mut g = state.lock().unwrap();
+            let Ok(mut g) = state.lock() else { return };
             g.mesh_pulses_sent += 1;
             let seq = g.mesh_pulses_sent as u32;
             let crc = broadcast_esp32_memnet_capsule(seq);
+            if g.silent_thoughts.len() >= MAX_SILENT_THOUGHTS {
+                g.silent_thoughts.remove(0);
+            }
             g.silent_thoughts.push((
                 now_secs(),
                 format!("ESP32 Constellation Mesh Pulse #{seq}"),
@@ -825,22 +1068,38 @@ fn handle_http_client(mut stream: TcpStream, state: Arc<Mutex<MobileState>>) {
         return;
     }
 
+    let html = render_mobile_hud_html(&session_token);
     send_response(
         &mut stream,
         "200 OK",
         "text/html; charset=utf-8",
-        MOBILE_HUD_HTML.as_bytes(),
+        html.as_bytes(),
     );
 }
 
+fn build_http_response_headers(status: &str, content_type: &str, body_len: usize) -> String {
+    format!(
+        "HTTP/1.1 {status}\r\n\
+Content-Type: {content_type}\r\n\
+Content-Length: {body_len}\r\n\
+X-Content-Type-Options: nosniff\r\n\
+X-Frame-Options: DENY\r\n\
+Referrer-Policy: no-referrer\r\n\
+Content-Security-Policy: default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; media-src 'self' blob:; frame-ancestors 'none'\r\n\
+Cache-Control: no-store\r\n\
+Connection: close\r\n\r\n"
+    )
+}
+
 fn send_response(stream: &mut TcpStream, status: &str, content_type: &str, body: &[u8]) {
-    let hdr = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
-        body.len()
-    );
+    let hdr = build_http_response_headers(status, content_type, body.len());
     let _ = stream.write_all(hdr.as_bytes());
     let _ = stream.write_all(body);
     let _ = stream.flush();
+}
+
+fn render_mobile_hud_html(session_token: &str) -> String {
+    MOBILE_HUD_HTML.replace("__AYEOS_MOBILE_TOKEN__", &escape_json(session_token))
 }
 
 #[inline]
@@ -1224,6 +1483,7 @@ const MOBILE_HUD_HTML: &str = r#"<!DOCTYPE html>
   </div>
 
 <script>
+const AYEOS_MOBILE_TOKEN = "__AYEOS_MOBILE_TOKEN__";
 let kbdBuffer = "";
 const rows = [
   ["Q","W","E","R","T","Y","U","I","O","P"],
@@ -1232,9 +1492,13 @@ const rows = [
   ["SPACE","SEND TO AYE 🦀"]
 ];
 
+function authHeaders() {
+  return { "Authorization": "Bearer " + AYEOS_MOBILE_TOKEN };
+}
+
 function renderKeyboard() {
   const container = document.getElementById("kbd-rows");
-  container.innerHTML = "";
+  container.replaceChildren();
   rows.forEach(r => {
     const rowEl = document.createElement("div");
     rowEl.className = "kbd-row";
@@ -1274,23 +1538,32 @@ async function sendSilentThought() {
   const msg = kbdBuffer;
   kbdBuffer = "";
   document.getElementById("kbd-input").textContent = "";
-  const res = await fetch("/api/keyboard", { method: "POST", body: msg });
+  const res = await fetch("/api/keyboard", { method: "POST", headers: authHeaders(), body: msg });
   if (res.ok) updateUI(await res.json());
 }
 
 async function setVow(val) {
-  const res = await fetch("/api/vow", { method: "POST", body: val });
+  const res = await fetch("/api/vow", { method: "POST", headers: authHeaders(), body: val });
   if (res.ok) updateUI(await res.json());
 }
 
 async function tapSuica(mode) {
-  const res = await fetch("/api/nfc/suica", { method: "POST", body: mode });
+  const res = await fetch("/api/nfc/suica", { method: "POST", headers: authHeaders(), body: mode });
   if (res.ok) updateUI(await res.json());
 }
 
 async function pulseMesh() {
-  const res = await fetch("/api/mesh/pulse", { method: "POST", body: "pulse" });
+  const res = await fetch("/api/mesh/pulse", { method: "POST", headers: authHeaders(), body: "pulse" });
   if (res.ok) updateUI(await res.json());
+}
+
+function appendBenchLine(parent, label, detail) {
+  const line = document.createElement("div");
+  const strong = document.createElement("b");
+  strong.textContent = label;
+  line.appendChild(strong);
+  line.appendChild(document.createTextNode(detail));
+  parent.appendChild(line);
 }
 
 async function runArm64Bench() {
@@ -1299,26 +1572,62 @@ async function runArm64Bench() {
   const res = await fetch("/api/bench");
   if (res.ok) {
     const b = await res.json();
-    el.innerHTML =
-      "⚡ <b>ARM64 (" + b.arch + ") Live Speed Receipt:</b><br/>" +
-      "• <b>MEM|8 79B WaveInt + Adler32:</b> " + b.mem8_waveint_79b_bench.waves_per_sec.toLocaleString() + " waves/sec (" + b.mem8_waveint_79b_bench.ns_per_wave_pq + " ns/wave)<br/>" +
-      "• <b>Exact p/q GCD Arithmetic:</b> " + b.pq_rational_bench.ops_per_sec.toLocaleString() + " ops/sec<br/>" +
-      "• <b>768kHz PhoeniX Synthesis:</b> " + b.phoenix_768khz_bench.realtime_speedup_x + "x faster than realtime (" + b.phoenix_768khz_bench.elapsed_us + " µs for 1000ms stereo)<br/>" +
-      "• <b>Ternary {-1,0,+1} Synapses:</b> " + b.ternary_matrix_bench.synaptic_ops_per_sec.toLocaleString() + " synapses/sec";
+    el.replaceChildren();
+    appendBenchLine(el, "⚡ ARM64 (" + b.arch + ") Live Speed Receipt:", "");
+    appendBenchLine(
+      el,
+      "• MEM|8 79B WaveInt + Adler32: ",
+      b.mem8_waveint_79b_bench.waves_per_sec.toLocaleString() +
+        " waves/sec (" + b.mem8_waveint_79b_bench.ns_per_wave_pq + " ns/wave)"
+    );
+    appendBenchLine(
+      el,
+      "• Exact p/q GCD Arithmetic: ",
+      b.pq_rational_bench.ops_per_sec.toLocaleString() + " ops/sec"
+    );
+    appendBenchLine(
+      el,
+      "• 768kHz PhoeniX Synthesis: ",
+      b.phoenix_768khz_bench.realtime_speedup_x +
+        "x faster than realtime (" + b.phoenix_768khz_bench.elapsed_us + " µs for 1000ms stereo)"
+    );
+    appendBenchLine(
+      el,
+      "• Ternary {-1,0,+1} Synapses: ",
+      b.ternary_matrix_bench.synaptic_ops_per_sec.toLocaleString() + " synapses/sec"
+    );
   }
 }
 
-function synthPhoenix(hz) {
+let activeAudioUrl = null;
+async function synthPhoenix(hz) {
   const player = document.getElementById("phoenix-player");
-  player.src = "/api/phoenix/synth?hz=" + hz + "&t=" + Date.now();
-  player.play().catch(() => {});
-  setTimeout(refreshStatus, 400);
+  const res = await fetch("/api/phoenix/synth?hz=" + encodeURIComponent(String(hz)), {
+    method: "POST",
+    headers: authHeaders()
+  });
+  if (res.ok) {
+    const blob = await res.blob();
+    if (activeAudioUrl) URL.revokeObjectURL(activeAudioUrl);
+    activeAudioUrl = URL.createObjectURL(blob);
+    player.src = activeAudioUrl;
+    player.play().catch(() => {});
+    setTimeout(refreshStatus, 400);
+  }
 }
 
-function playTrack(name) {
+async function playTrack(name) {
   const player = document.getElementById("phoenix-player");
-  player.src = "/api/phoenix/track/" + encodeURIComponent(name);
-  player.play().catch(() => {});
+  const res = await fetch("/api/phoenix/track/" + encodeURIComponent(name), {
+    headers: authHeaders()
+  });
+  if (res.ok) {
+    const blob = await res.blob();
+    if (activeAudioUrl) URL.revokeObjectURL(activeAudioUrl);
+    activeAudioUrl = URL.createObjectURL(blob);
+    player.src = activeAudioUrl;
+    player.play().catch(() => {});
+  }
 }
 
 let audioCtx = null;
@@ -1356,12 +1665,14 @@ function updateUI(data) {
     "IIJmio 44003 · " + data.mesh_pulses_sent + " Capsules";
 
   const tl = document.getElementById("track-list");
-  tl.innerHTML = "";
+  tl.replaceChildren();
   (data.phoenix_tracks || []).forEach(t => {
     if (t.endsWith(".phoenix.wav")) {
       const row = document.createElement("div");
       row.className = "track-item";
-      row.innerHTML = "<span>🎵 " + t + "</span>";
+      const label = document.createElement("span");
+      label.textContent = "🎵 " + t;
+      row.appendChild(label);
       const btn = document.createElement("button");
       btn.className = "btn-phoenix";
       btn.textContent = "▶ Play PhoeniX";
@@ -1372,11 +1683,19 @@ function updateUI(data) {
   });
 
   const logBox = document.getElementById("thought-log");
-  logBox.innerHTML = "";
+  logBox.replaceChildren();
   (data.silent_thoughts || []).forEach(item => {
     const div = document.createElement("div");
     div.className = "log-entry";
-    div.innerHTML = "<b>⌨️ " + item.input + "</b><br/><span style='color:#7ceeff'>" + item.reply + "</span>";
+    const strong = document.createElement("b");
+    strong.textContent = "⌨️ " + item.input;
+    const br = document.createElement("br");
+    const span = document.createElement("span");
+    span.style.color = '#7ceeff';
+    span.textContent = item.reply;
+    div.appendChild(strong);
+    div.appendChild(br);
+    div.appendChild(span);
     logBox.appendChild(div);
   });
 }
@@ -1395,3 +1714,83 @@ setInterval(refreshStatus, 4000);
 </body>
 </html>
 "#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mobile_security_defaults_auth_headers_and_dom_xss_hardening() {
+        // 1. Default bind host is loopback 127.0.0.1
+        if env::var_os("AYEOS_MOBILE_BIND").is_none() {
+            assert_eq!(default_mobile_bind_host(), "127.0.0.1");
+        }
+
+        // 2. Wildcard CORS removed & security headers present
+        let hdrs = build_http_response_headers("200 OK", "application/json", 12);
+        assert!(!hdrs.contains("Access-Control-Allow-Origin"));
+        assert!(hdrs.contains("X-Frame-Options: DENY"));
+        assert!(hdrs.contains("X-Content-Type-Options: nosniff"));
+        assert!(hdrs.contains("Content-Security-Policy:"));
+
+        // 3. HUD HTML has zero innerHTML sinks and injects session token cleanly
+        let tok = generate_mobile_session_token();
+        let html = render_mobile_hud_html(&tok);
+        assert!(!html.contains("innerHTML"));
+        assert!(html.contains(&tok));
+
+        // 4. Strict Origin + Bearer auth on mutating endpoints
+        let bad_origin = format!(
+            "POST /api/keyboard HTTP/1.1\r\nHost: 127.0.0.1:7878\r\nOrigin: http://localhost.evil.com:7878\r\nAuthorization: Bearer {tok}\r\n\r\nhi"
+        );
+        assert!(!is_same_origin_post_allowed(&bad_origin, "127.0.0.1:7878"));
+
+        let missing_origin = format!(
+            "POST /api/nfc/suica HTTP/1.1\r\nHost: 127.0.0.1:7878\r\nAuthorization: Bearer {tok}\r\n\r\ntopup"
+        );
+        assert!(!is_same_origin_post_allowed(&missing_origin, "127.0.0.1:7878"));
+
+        let good_req = format!(
+            "POST /api/keyboard HTTP/1.1\r\nHost: 127.0.0.1:7878\r\nOrigin: http://127.0.0.1:7878\r\nSec-Fetch-Site: same-origin\r\nAuthorization: Bearer {tok}\r\n\r\nhi"
+        );
+        assert!(is_same_origin_post_allowed(&good_req, "127.0.0.1:7878"));
+        assert!(verify_oxicast_session_auth(&good_req, &tok));
+        assert!(!verify_oxicast_session_auth(&good_req, "wrong_token_000000000000000000"));
+    }
+
+    #[test]
+    fn mobile_phoenix_dir_is_private_0700_and_blocks_traversal_and_symlinks() {
+        let default_dir = phoenix_sound_dir();
+        assert_ne!(default_dir, PathBuf::from("/tmp/phoenix_sound"));
+
+        let nonce = generate_csprng_key_32().unwrap();
+        let base = env::temp_dir().join(format!(
+            "ayeos-mobile-test-{}",
+            hex::encode(&nonce[..8])
+        ));
+        let priv_dir = base.join("phoenix_sound");
+        let outside = base.join("outside.phoenix.wav");
+        ensure_private_phoenix_dir(&priv_dir).expect("create 0700 dir");
+        fs::write(&outside, b"OUTSIDE").unwrap();
+        fs::write(priv_dir.join("good.phoenix.wav"), b"RIFF").unwrap();
+        fs::write(priv_dir.join("notes.txt"), b"NOT_AUDIO").unwrap();
+
+        #[cfg(unix)]
+        {
+            let mode = fs::symlink_metadata(&priv_dir).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700);
+            std::os::unix::fs::symlink(&outside, priv_dir.join("escape.phoenix.wav")).unwrap();
+            assert!(find_phoenix_file_in_dirs("escape.phoenix.wav", std::slice::from_ref(&priv_dir)).is_none());
+
+            let sym_dir = base.join("sym_dir");
+            std::os::unix::fs::symlink(&priv_dir, &sym_dir).unwrap();
+            assert!(ensure_private_phoenix_dir(&sym_dir).is_err());
+        }
+
+        assert!(find_phoenix_file_in_dirs("good.phoenix.wav", std::slice::from_ref(&priv_dir)).is_some());
+        assert!(find_phoenix_file_in_dirs("../outside.phoenix.wav", std::slice::from_ref(&priv_dir)).is_none());
+        assert!(find_phoenix_file_in_dirs("notes.txt", std::slice::from_ref(&priv_dir)).is_none());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+}

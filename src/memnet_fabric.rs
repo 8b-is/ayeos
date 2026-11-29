@@ -23,12 +23,13 @@
 //! 100% integer arithmetic (`u8`, `u16`, `u32`, `u64`, `i64`, `p/q`). Zero floating-point types.
 
 use crate::genesis::{
-    cap_mask, derive_learning_genesis, encode_memnet_frame, verify_memnet_frame, CapabilityTicket,
+    cap_mask, constant_time_eq_32, derive_learning_genesis, encode_memnet_frame,
+    generate_csprng_key_32, load_or_create_master_key, verify_memnet_frame, CapabilityTicket,
     MEMNET_HEADER_LEN,
 };
 use crate::memnet::{MemnetAddress, MemnetNode};
 use crate::prng::seed_hash_hex;
-use std::net::{Ipv4Addr, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, UdpSocket};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -95,9 +96,47 @@ pub struct MemnetFabricBackend {
 }
 
 impl MemnetFabricBackend {
-    /// Initialize a new `MemnetFabricBackend` anchored to the deterministic `LINOSV` genesis root.
+    /// Initialize a new `MemnetFabricBackend` using the host's CSPRNG `0o600` master keyfile
+    /// (`$AYEOS_MASTER_KEY_FILE` or `~/.config/ayeos/master.key`), falling back only to a fresh
+    /// per-process CSPRNG key in environments without `$HOME` (e.g. diskless PID 1).
+    /// NEVER uses public constants (`derive_learning_genesis`) as `master_key`.
     pub fn new(mother_ip: [u8; 4], oxicast_port: u16, dhcp_mode: DhcpChannelMode) -> Self {
-        let (genesis_root, _phase_vec) = derive_learning_genesis();
+        let master_key = Self::resolve_host_master_key();
+        Self::new_with_master_key(mother_ip, oxicast_port, dhcp_mode, master_key)
+    }
+
+    fn resolve_host_master_key() -> [u8; 32] {
+        #[cfg(test)]
+        {
+            if std::env::var_os("AYEOS_MASTER_KEY_FILE").is_some() {
+                if let Ok(key) = load_or_create_master_key() {
+                    return key;
+                }
+            }
+            generate_csprng_key_32().expect("OS CSPRNG unavailable for MEMNET master_key")
+        }
+        #[cfg(not(test))]
+        {
+            load_or_create_master_key()
+                .or_else(|_| generate_csprng_key_32())
+                .expect("OS CSPRNG unavailable for MEMNET master_key")
+        }
+    }
+
+    /// Initialize a `MemnetFabricBackend` with an explicitly supplied 32-byte secret `master_key`.
+    /// Panics if `master_key` is all-zero or equals the public `derive_learning_genesis()` constant.
+    pub fn new_with_master_key(
+        mother_ip: [u8; 4],
+        oxicast_port: u16,
+        dhcp_mode: DhcpChannelMode,
+        master_key: [u8; 32],
+    ) -> Self {
+        let (public_genesis, _phase_vec) = derive_learning_genesis();
+        assert!(
+            !constant_time_eq_32(&master_key, &[0u8; 32])
+                && !constant_time_eq_32(&master_key, &public_genesis),
+            "MemnetFabricBackend refuses all-zero or public-constant master_key"
+        );
         let ip_str = format!(
             "{}.{}.{}.{}",
             mother_ip[0], mother_ip[1], mother_ip[2], mother_ip[3]
@@ -134,7 +173,7 @@ impl MemnetFabricBackend {
             oxicast_port,
             memnet_port: 9876,
             dhcp_mode,
-            master_key: genesis_root,
+            master_key,
             nodes: vec![mother_node.clone()],
             mother_node,
             leases: Vec::new(),
@@ -897,13 +936,56 @@ pub fn handle_dns_query_packet(
     Some(resp)
 }
 
+/// Default bind host for the MEMNET UDP DNS forwarder (`127.0.0.1` loopback by default;
+/// set `AYEOS_DNS_BIND` explicitly to bind a LAN interface).
+pub fn default_dns_bind_host() -> String {
+    std::env::var("AYEOS_DNS_BIND")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "127.0.0.1".to_string())
+}
+
+/// Allow upstream DNS forwarding only for loopback or private LAN peers (prevents open DNS reflection).
+pub fn is_dns_forward_peer_allowed(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
+        IpAddr::V6(v6) => {
+            v6.is_loopback() || ((v6.segments()[0] & 0xfe00) == 0xfc00) || ((v6.segments()[0] & 0xffc0) == 0xfe80)
+        }
+    }
+}
+
+/// RFC 8259 JSON string escaping for untrusted/dynamic fields in `build_memnet_fabric_json`.
+pub fn json_escape_fabric_str(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() + 8);
+    for ch in input.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\x08' => out.push_str("\\b"),
+            '\x0c' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                out.push_str(&format!("\\u{:04x}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 /// Spawn the Sovereign MEMNET-Backed DNS + DHCP/ProxyDHCP/iPXE listeners on network channels.
-/// - DNS binds to `:53` (if root / `CAP_NET_BIND_SERVICE`) and `:8053` (always available).
+/// - DNS binds to `127.0.0.1` by default (override with `AYEOS_DNS_BIND`) on `:53` and `:8053`,
+///   and refuses to forward upstream queries for non-private/non-loopback peers.
 /// - DHCP/ProxyDHCP binds to `:67` / `:4011` (if root) and `:6767` (always available).
 pub fn spawn_memnet_dns_and_dhcp_daemons(backend: Arc<Mutex<MemnetFabricBackend>>) {
-    // 1. Spawn MEMNET DNS Resolver (`:53` + `:8053`)
+    // 1. Spawn MEMNET DNS Resolver (`127.0.0.1:53` + `127.0.0.1:8053` by default)
+    let dns_bind = default_dns_bind_host();
     for port in [53u16, 8053u16] {
-        let Ok(sock) = UdpSocket::bind(("0.0.0.0", port)) else {
+        let Ok(sock) = UdpSocket::bind((dns_bind.as_str(), port)) else {
             continue;
         };
         let backend_dns = Arc::clone(&backend);
@@ -921,8 +1003,8 @@ pub fn spawn_memnet_dns_and_dhcp_daemons(backend: Arc<Mutex<MemnetFabricBackend>
 
                 if let Some(resp) = local_reply {
                     let _ = sock.send_to(&resp, peer);
-                } else {
-                    // Forward external domain queries to 1.1.1.1:53
+                } else if is_dns_forward_peer_allowed(peer.ip()) {
+                    // Forward external domain queries to 1.1.1.1:53 ONLY for loopback/private peers
                     if let Ok(fwd) = UdpSocket::bind("0.0.0.0:0") {
                         let _ = fwd.set_read_timeout(Some(Duration::from_millis(1200)));
                         if fwd.send_to(query, "1.1.1.1:53").is_ok() {
@@ -1008,11 +1090,11 @@ pub fn build_memnet_fabric_json(backend: &MemnetFabricBackend) -> String {
         let tags_joined = n.address.tags.join(",");
         nodes_json.push_str(&format!(
             "{{\"host\":\"{}\",\"port\":{},\"role\":\"{}\",\"tags\":\"{}\",\"vector\":\"{}\",\"alive\":{}}}",
-            n.host,
+            json_escape_fabric_str(&n.host),
             n.port,
-            n.address.role,
-            tags_joined,
-            n.address.vector_hash.as_deref().unwrap_or("LINOSV"),
+            json_escape_fabric_str(&n.address.role),
+            json_escape_fabric_str(&tags_joined),
+            json_escape_fabric_str(n.address.vector_hash.as_deref().unwrap_or("LINOSV")),
             if n.alive { "true" } else { "false" }
         ));
     }
@@ -1035,11 +1117,11 @@ pub fn build_memnet_fabric_json(backend: &MemnetFabricBackend) -> String {
         leases_json.push_str(&format!(
             "{{\"mac\":\"{mac_s}\",\"ip\":\"{ip_s}\",\"hostname\":\"{}\",\"role\":\"{}\",\
 \"is_raspberry_pi\":{},\"is_ipxe\":{},\"bootfile\":\"{}\",\"cap_mask\":{}}}",
-            l.hostname,
-            l.node.address.role,
+            json_escape_fabric_str(&l.hostname),
+            json_escape_fabric_str(&l.node.address.role),
             if l.is_raspberry_pi { "true" } else { "false" },
             if l.is_ipxe { "true" } else { "false" },
-            l.bootfile_url,
+            json_escape_fabric_str(&l.bootfile_url),
             l.ticket.cap_mask
         ));
     }
@@ -1304,5 +1386,46 @@ mod tests {
         }
         assert!(backend.leases.len() <= 256);
         assert!(backend.nodes.len() <= 256);
+    }
+
+    #[test]
+    fn memnet_fabric_uses_csprng_master_key_loopback_dns_and_safe_json_escaping() {
+        let (public_genesis, _) = derive_learning_genesis();
+        let b1 = MemnetFabricBackend::new([172, 16, 47, 76], 8432, DhcpChannelMode::PureProxyDhcpNoIp);
+        let b2 = MemnetFabricBackend::new([172, 16, 47, 76], 8432, DhcpChannelMode::PureProxyDhcpNoIp);
+        assert_ne!(b1.master_key, public_genesis);
+        assert_ne!(b1.master_key, [0u8; 32]);
+        assert_ne!(b1.master_key, b2.master_key);
+
+        // DNS defaults to 127.0.0.1 unless AYEOS_DNS_BIND is set, and rejects public peers
+        if std::env::var_os("AYEOS_DNS_BIND").is_none() {
+            assert_eq!(default_dns_bind_host(), "127.0.0.1");
+        }
+        assert!(is_dns_forward_peer_allowed(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+        assert!(is_dns_forward_peer_allowed(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 20))));
+        assert!(!is_dns_forward_peer_allowed(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))));
+        assert!(!is_dns_forward_peer_allowed(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 5))));
+
+        // Hostile strings in node role/tags/vector must produce valid JSON without key injection
+        let mut backend = b1;
+        backend.nodes.push(MemnetNode {
+            address: MemnetAddress {
+                geo: None,
+                role: "peer\",\"pwned\":true,\"x\":\"y".to_string(),
+                tags: vec!["a\\b".to_string(), "line1\nline2\x07".to_string()],
+                vector_hash: Some("vec\"\\quote".to_string()),
+            },
+            host: "127.0.0.1".to_string(),
+            port: 8432,
+            alive: true,
+        });
+        let json = build_memnet_fabric_json(&backend);
+        let parsed: serde_json::Value = serde_json::from_str(&json).expect("valid escaped JSON");
+        let injected_node = &parsed["nodes"][1];
+        assert!(injected_node.get("pwned").is_none());
+        assert_eq!(
+            injected_node["role"].as_str().unwrap(),
+            "peer\",\"pwned\":true,\"x\":\"y"
+        );
     }
 }

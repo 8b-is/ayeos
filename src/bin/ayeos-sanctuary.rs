@@ -167,7 +167,22 @@ fn main() {
         .and_then(|i| args.get(i + 1))
         .and_then(|s| parse_ipv4_octets(s));
 
+    let bind_host = args
+        .iter()
+        .position(|a| a == "--bind")
+        .and_then(|i| args.get(i + 1))
+        .cloned()
+        .or_else(|| {
+            if args.iter().any(|a| a == "--allow-lan") {
+                Some("0.0.0.0".to_string())
+            } else {
+                None
+            }
+        })
+        .unwrap_or_else(ayeos::oxicast::default_oxicast_bind_host);
+
     run_ayeos_sanctuary_daemon_with_config(SanctuaryRunConfig {
+        bind_host,
         port,
         peer_mother,
         proxy_dhcp_only,
@@ -392,8 +407,13 @@ fn replicate_from_mother_peer(mother_host: &str) {
             "geo:sanctuary + role:ayeos.tv.diskless_pi + tags:oxicast,phoenix,ipxe,ram_mother + vector:{}",
             &seed_hash_hex()[..16]
         );
+        let auth_hdr = env::var("AYEOS_OXICAST_TOKEN")
+            .ok()
+            .filter(|t| !t.trim().is_empty())
+            .map(|t| format!("Authorization: Bearer {}\r\n", t.trim()))
+            .unwrap_or_default();
         let req = format!(
-            "POST /api/memnet/register HTTP/1.1\r\nHost: {mother_host}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            "POST /api/memnet/register HTTP/1.1\r\nHost: {mother_host}\r\nOrigin: http://{mother_host}\r\n{auth_hdr}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
         );
         let _ = stream.write_all(req.as_bytes());
@@ -427,8 +447,13 @@ fn cast_markdown_to_peer(host: &str, title: &str, markdown: &str) {
         }
     };
     let payload = format!("{title}\n{}", markdown.replace("\\n", "\n"));
+    let auth_hdr = env::var("AYEOS_OXICAST_TOKEN")
+        .ok()
+        .filter(|t| !t.trim().is_empty())
+        .map(|t| format!("Authorization: Bearer {}\r\n", t.trim()))
+        .unwrap_or_default();
     let req = format!(
-        "POST /api/oxicast/cast HTTP/1.1\r\nHost: {host}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+        "POST /api/oxicast/cast HTTP/1.1\r\nHost: {host}\r\nOrigin: http://{host}\r\n{auth_hdr}Content-Length: {}\r\nConnection: close\r\n\r\n{payload}",
         payload.len()
     );
     let _ = stream.write_all(req.as_bytes());

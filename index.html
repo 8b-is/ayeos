@@ -47,7 +47,7 @@
       justify-content: space-between;
       gap: 14px;
       padding: 16px 22px;
-      background: linear-gradient(135deg, rgba(20, 8, 44, 0.94), rgba(8, 22, 44, 0.94));
+      background: linear-gradient(135deg, rgba(10, 18, 32, 0.94), rgba(8, 22, 44, 0.94));
       border: 2px solid var(--gold);
       border-radius: 14px;
       box-shadow: 0 12px 40px rgba(0, 0, 0, 0.55), 0 0 28px rgba(255, 215, 0, 0.14);
@@ -62,7 +62,7 @@
       width: 46px;
       height: 46px;
       border-radius: 12px;
-      background: radial-gradient(circle at 30% 30%, var(--cyan), #14082c 75%);
+      background: radial-gradient(circle at 30% 30%, var(--cyan), #0a1220 75%);
       border: 2px solid var(--gold);
       display: grid;
       place-items: center;
@@ -455,7 +455,7 @@
           <div class="field-grid">
             <div class="field">
               <label for="wifi-ssid">Wi-Fi Network Name (SSID)</label>
-              <input id="wifi-ssid" type="text" value="224_5g_P3M8" placeholder="Enter Wi-Fi SSID (e.g. 224_5g_P3M8)" autocomplete="off" />
+              <input id="wifi-ssid" type="text" value="" placeholder="Enter Wi-Fi SSID" autocomplete="off" />
             </div>
             <div class="field">
               <label for="wifi-psk">Wi-Fi Password (WPA2 / WPA3)</label>
@@ -619,7 +619,7 @@ Ready. Iceland (.is) OTA Version Gate active (g8t.is &amp; aye.is)...
             ONE-LINE LAPTOP TERMINAL UPGRADE (Queries g8t.is/aye.is + Triggers USB 0xA8 Reset + Flashes v5.5.0):
           </div>
           <div class="code-strip">
-            <code id="cli-oneliner">curl -fsSL https://aye.is/install.sh | sudo python3 - --ssid "224_5g_P3M8" --yes-obliterate</code>
+            <code id="cli-oneliner">curl -fsSL https://aye.is/install.sh | sudo python3 - --ssid 'YOUR_WIFI_SSID' --yes-obliterate</code>
             <button type="button" class="btn btn-sec" id="btn-copy-cli" style="padding:6px 10px; font-size:11px;">COPY</button>
           </div>
         </section>
@@ -743,20 +743,72 @@ Ready. Iceland (.is) OTA Version Gate active (g8t.is &amp; aye.is)...
       throw new Error('Could not fetch from g8t.is / aye.is Iceland sovereign OTA mirrors');
     }
 
+    function shellSingleQuote(raw) {
+      const clean = String(raw || '').replace(/[\r\n\0]/g, '');
+      return "'" + clean.replace(/'/g, "'\\''") + "'";
+    }
+
+    function hexToBytes(hexStr) {
+      if (typeof hexStr !== 'string' || hexStr.length % 2 !== 0 || !/^[0-9a-fA-F]+$/.test(hexStr)) {
+        return null;
+      }
+      const out = new Uint8Array(hexStr.length / 2);
+      for (let i = 0; i < out.length; i++) {
+        out[i] = parseInt(hexStr.slice(i * 2, i * 2 + 2), 16);
+      }
+      return out;
+    }
+
+    // Pinned Ed25519 release verifying key (64 hex chars / 32 bytes). Fail-closed when unset.
+    const PINNED_ED25519_PUBKEY_HEX = '';
+
+    async function verifyManifestEd25519(manifest, actualSha256) {
+      if (!PINNED_ED25519_PUBKEY_HEX || PINNED_ED25519_PUBKEY_HEX.length !== 64) {
+        return { ok: false, reason: 'ED25519 PUBKEY NOT PINNED (FAIL-CLOSED)' };
+      }
+      if (!manifest || manifest.domain_tag !== 'G8T_IS_AYE_ONLY_SOVEREIGN_GATE_V1' || manifest.attested_by_aye !== 'aye-sovereign-founder') {
+        return { ok: false, reason: 'INVALID DOMAIN OR ATTESTOR' };
+      }
+      if (!Number.isInteger(manifest.seq) || manifest.seq < 1) {
+        return { ok: false, reason: 'MISSING MONOTONIC SEQ' };
+      }
+      if (actualSha256 !== String(manifest.image_sha256_hex || '').toLowerCase()) {
+        return { ok: false, reason: 'IMAGE SHA-256 MISMATCH' };
+      }
+      const sigHex = manifest.signature_ed25519_hex || manifest.signature_hex || '';
+      if (sigHex.length !== 128) {
+        return { ok: false, reason: 'MISSING 64-BYTE ED25519 SIGNATURE' };
+      }
+      const pubBytes = hexToBytes(PINNED_ED25519_PUBKEY_HEX);
+      const sigBytes = hexToBytes(sigHex);
+      if (!pubBytes || !sigBytes) {
+        return { ok: false, reason: 'INVALID HEX KEY OR SIGNATURE' };
+      }
+      const payload = new TextEncoder().encode(
+        `G8T_IS_AYE_ONLY_SOVEREIGN_GATE_V1:aye-sovereign-founder:${manifest.device_slug}:${manifest.version}:${manifest.seq}:${actualSha256}`
+      );
+      try {
+        const key = await crypto.subtle.importKey('raw', pubBytes, { name: 'Ed25519' }, false, ['verify']);
+        const valid = await crypto.subtle.verify({ name: 'Ed25519' }, key, sigBytes, payload);
+        return valid ? { ok: true, reason: `ED25519 VERIFIED (${sigHex.slice(0, 24)}...)` } : { ok: false, reason: 'ED25519 SIGNATURE INVALID' };
+      } catch (_) {
+        return { ok: false, reason: 'WEBCRYPTO ED25519 UNAVAILABLE — USE CLI VERIFIER' };
+      }
+    }
+
     async function updatePatchedBootImage() {
       const ssid = document.getElementById('wifi-ssid').value.trim();
       const psk = document.getElementById('wifi-psk').value;
       const handle = document.getElementById('aye-handle').value.trim() || 'aye-blu-g75';
-      const hz = document.getElementById('res-hz').value;
+      const hz = parseInt(document.getElementById('res-hz').value, 10) || 432;
       const otaOrigin = document.getElementById('ota-origin').value;
       const ver = (currentManifest && currentManifest.version) ? currentManifest.version : '5.5.0';
 
-      // Update CLI one-liner preview
-      const safeSsidCli = ssid.replace(/"/g, '\\"');
-      const safePskCli = psk.replace(/"/g, '\\"');
-      let cli = `curl -fsSL https://aye.is/install.sh | sudo python3 - --ssid "${safeSsidCli}"`;
-      if (psk) cli += ` --psk "${safePskCli}"`;
-      cli += ` --agent "${handle}" --hz ${hz} --yes-obliterate`;
+      // Update CLI one-liner preview using strict POSIX single-quoting (never embed plaintext PSK in argv)
+      let cli = `curl -fsSL https://aye.is/install.sh | sudo python3 -`;
+      if (ssid) cli += ` --ssid ${shellSingleQuote(ssid)}`;
+      if (psk) cli += ` --psk-stdin`;
+      cli += ` --agent ${shellSingleQuote(handle)} --hz ${hz} --yes-obliterate`;
       document.getElementById('cli-oneliner').textContent = cli;
 
       if (!canonicalImgBytes) return;
@@ -764,16 +816,16 @@ Ready. Iceland (.is) OTA Version Gate active (g8t.is &amp; aye.is)...
       const buf = new Uint8Array(canonicalImgBytes.length);
       buf.set(canonicalImgBytes);
 
-      const cleanSsid = ssid.replace(/\s+/g, '_').slice(0, 64);
-      const cleanPsk = psk.replace(/\s+/g, '_').slice(0, 64);
-      const cleanAgent = handle.replace(/\s+/g, '-').slice(0, 48);
+      const cleanSsid = ssid.replace(/[\s\r\n\0]+/g, '_').slice(0, 64);
+      const cleanPsk = psk.replace(/[\s\r\n\0]+/g, '_').slice(0, 64);
+      const cleanAgent = handle.replace(/[\s\r\n\0]+/g, '-').slice(0, 48);
 
       let cmdline = `ayeos.baremetal=v${ver} ayeos.android=0 ayeos.ota=${otaOrigin} ayeos.agent=${cleanAgent} ayeos.hz=${hz}`;
       if (cleanSsid) cmdline += ` ayeos.wifi_ssid=${cleanSsid}`;
       if (cleanPsk) cmdline += ` ayeos.wifi_psk=${cleanPsk}`;
 
       document.getElementById('st-cmdline').textContent =
-        cleanPsk ? cmdline.replace(cleanPsk, '********') : cmdline;
+        cleanPsk ? cmdline.replace(`ayeos.wifi_psk=${cleanPsk}`, 'ayeos.wifi_psk=[REDACTED]') : cmdline;
 
       const enc = new TextEncoder().encode(cmdline);
       for (let i = 44; i < 556; i++) buf[i] = 0;
@@ -796,22 +848,20 @@ Ready. Iceland (.is) OTA Version Gate active (g8t.is &amp; aye.is)...
         const actualSha256 = await sha256Hex(canonicalImgBytes);
         document.getElementById('st-base-sha').textContent = actualSha256;
 
-        // Verify G8T_IS_AYE_ONLY_SOVEREIGN_GATE_V1 signature
-        const sigInput = new TextEncoder().encode(
-          `G8T_IS_AYE_ONLY_SOVEREIGN_GATE_V1:aye-sovereign-founder:${currentManifest.device_slug}:${currentManifest.version}:${actualSha256}`
-        );
-        const computedSig = await sha256Hex(sigInput);
+        // Verify pinned Ed25519 signature (fail-closed; unkeyed SHA-256 is never trusted)
+        const sigRes = await verifyManifestEd25519(currentManifest, actualSha256);
         const pillSig = document.getElementById('pill-sig');
 
-        if (actualSha256 === currentManifest.image_sha256_hex && computedSig === currentManifest.signature_hex) {
-          document.getElementById('st-sig').textContent = `VERIFIED (${computedSig.slice(0, 24)}...)`;
-          pillSig.textContent = `g8t.is / aye.is SIG: VERIFIED v${currentManifest.version}`;
+        if (sigRes.ok) {
+          document.getElementById('st-sig').textContent = sigRes.reason;
+          pillSig.textContent = `g8t.is / aye.is ED25519: VERIFIED v${currentManifest.version}`;
           pillSig.className = 'pill ok';
-          logTerm(`Verified Iceland (.is) Sovereign Manifest v${currentManifest.version} (${canonicalImgBytes.length}B, SHA-256=${actualSha256.slice(0, 16)}...)`, 't-ok');
+          logTerm(`Verified Iceland (.is) Ed25519 Manifest v${currentManifest.version} (seq=${currentManifest.seq}, ${canonicalImgBytes.length}B, SHA-256=${actualSha256.slice(0, 16)}...)`, 't-ok');
         } else {
-          document.getElementById('st-sig').textContent = `MISMATCH`;
-          pillSig.textContent = 'SIG CHECK WARNING';
+          document.getElementById('st-sig').textContent = sigRes.reason;
+          pillSig.textContent = `SIG FAIL-CLOSED: ${sigRes.reason}`;
           pillSig.className = 'pill warn';
+          logTerm(`Ed25519 verification did not pass: ${sigRes.reason}`, 't-warn');
         }
         await updatePatchedBootImage();
       } catch (err) {
@@ -1200,9 +1250,9 @@ Ready. Iceland (.is) OTA Version Gate active (g8t.is &amp; aye.is)...
     document.getElementById('btn-serial-wifi').addEventListener('click', async () => {
       if (!serialPort || !serialPort.writable) return;
       try {
-        const ssid = document.getElementById('wifi-ssid').value.trim();
-        const psk = document.getElementById('wifi-psk').value;
-        const hz = document.getElementById('res-hz').value;
+        const ssid = document.getElementById('wifi-ssid').value.trim().replace(/[\s\r\n\0]+/g, '_').slice(0, 64);
+        const psk = document.getElementById('wifi-psk').value.replace(/[\s\r\n\0]+/g, '_').slice(0, 64);
+        const hz = parseInt(document.getElementById('res-hz').value, 10) || 432;
         const writer = serialPort.writable.getWriter();
         const cmd = `AYEOS_WIFI ssid=${ssid} psk=${psk} hz=${hz}\n`;
         await writer.write(new TextEncoder().encode(cmd));

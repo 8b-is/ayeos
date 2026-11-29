@@ -2,22 +2,28 @@
 """AyeOS 5.6 Live Hardware Debug Socket Server & CLI Client (ADBG v1).
 
 Zero floating-point arithmetic. Linux stdlib only.
-Bridges UNIX domain socket (/tmp/ayeos-debug.sock) and TCP (127.0.0.1:4328)
+Bridges a private 0600 UNIX domain socket ($XDG_RUNTIME_DIR/ayeos-debug.sock or
+~/.cache/ayeos/ayeos-debug.sock) and loopback TCP/HTTP (127.0.0.1:4328 / :4380)
 to the AyeOS bare-metal USB EP0 debugger on BLU G75 (18d1:4ee0 bcdDevice=0562):
   - (0xc0, 0xb9) / (0xc0, 0xba): ADBG 64-byte live PMIC, SmartPA, MMIO, SPI0,
     continuous synth hold, and touch/piano/tracker injection
   - (0xc0, 0xb8): ATRK ScreamTracker & 24-key Piano playback
-  - (0xc0, 0xa8, wValue=0xa8e0): AOTA remote reboot into fastboot
+  - (0xc0, 0xa8, wValue=0xa8e0): AOTA remote reboot into fastboot (gated by --allow-hw-write)
 """
 import argparse
+import hmac
+import html
 import json
 import os
 from pathlib import Path
+import secrets
 import select
 import socket
+import stat
 import struct
 import sys
 import time
+import urllib.parse
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -25,10 +31,33 @@ import capture_board4 as b4
 import capture_tone as ct
 import screamtracker_jam as jam
 
-DEFAULT_UNIX_SOCK = "/tmp/ayeos-debug.sock"
+
+def default_unix_socket_path():
+    xdg = os.environ.get("XDG_RUNTIME_DIR", "").strip()
+    if xdg:
+        try:
+            st = os.lstat(xdg)
+            if (
+                stat.S_ISDIR(st.st_mode)
+                and not stat.S_ISLNK(st.st_mode)
+                and st.st_uid == os.getuid()
+            ):
+                return os.path.join(xdg, "ayeos-debug.sock")
+        except OSError:
+            pass
+    return os.path.join(os.path.expanduser("~"), ".cache", "ayeos", "ayeos-debug.sock")
+
+
+DEFAULT_UNIX_SOCK = default_unix_socket_path()
 DEFAULT_TCP_HOST = "127.0.0.1"
 DEFAULT_TCP_PORT = 4328
 DEFAULT_HTTP_PORT = 4380
+HTTP_BIND_HOST = "127.0.0.1"
+MAX_HTTP_BODY_BYTES = 65536
+
+DANGEROUS_HW_WRITE_COMMANDS = frozenset(
+    {"mmio_write", "pmic_write", "pa_write", "spi_xfer", "ota_reboot"}
+)
 
 QWAVE_STATE = {
     "scroll_y": 0,
@@ -187,8 +216,14 @@ def exec_debug_op(usb, op_val, idx=0, timeout_ms=2500, initial_wait_ms=25):
     return decode_adbg(usb.read(0xc0, 0xba, 0, 0, 64))
 
 
-def execute_request(req, device_path=None):
+def execute_request(req, device_path=None, allow_hw_write=False):
     cmd = str(req.get("cmd", "status")).strip().lower()
+    if cmd in DANGEROUS_HW_WRITE_COMMANDS and not allow_hw_write:
+        return {
+            "ok": False,
+            "error": f"command '{cmd}' is disabled unless --allow-hw-write is passed",
+            "blocked_command": cmd,
+        }
     usb, path = open_debug_usb(device_path)
     try:
         if cmd == "status":
@@ -744,10 +779,10 @@ QWAVE_STUDIO_HTML = """<!DOCTYPE html>
         <span>18d1:4ee0 (0562)</span>
       </div>
       <div style="font-size:13px; line-height:20px; color:#d8e2ff;">
-        <p><b>Touch &amp; Scroll Active:</b> Click or drag any piano key, tracker row, or scroll the Qwave Browser viewport on the left (with mouse wheel, trackpad two-finger scroll, or touch). Every action sends exact integer coordinates `(x, y)` over `/tmp/ayeos-debug.sock` to the BLU G75!</p>
+        <p><b>Touch &amp; Scroll Active:</b> Click or drag any piano key, tracker row, or scroll the Qwave Browser viewport on the left (with mouse wheel, trackpad two-finger scroll, or touch). Every action sends exact integer coordinates `(x, y)` over `__UNIX_SOCK_DISPLAY__` to the BLU G75!</p>
         <p><b>Physical Handset Controls:</b> Tap <b>Volume Up / Down</b> on the phone to scroll Qwave + step through ScreamTracker notes, or hold for 1 second to play the full 8-row S3M arpeggio!</p>
       </div>
-      <pre id="telemetryBox">Connecting to /tmp/ayeos-debug.sock...</pre>
+      <pre id="telemetryBox">Connecting to __UNIX_SOCK_DISPLAY__...</pre>
     </div>
   </div>
 
@@ -786,7 +821,7 @@ const DOCS = [
     "Every musical interval is p/q exact integer.",
     "MT6358 SGEN -> HPL/HPR -> Dual AW87394 SmartPAs.",
     "Tap any 24-key Piano note or S3M row above.",
-    "Live USB EP0 socket: /tmp/ayeos-debug.sock",
+    "Live USB EP0 socket: __UNIX_SOCK_JS__",
     "Qwave Studio mirror: http://127.0.0.1:4380",
     "Constellation Ink: #05060a / #62e6c9 / #e8b05c",
     "Six Pillars: Compassion Understanding Moderation",
@@ -823,6 +858,7 @@ const DOCS = [
   ]
 ];
 
+const AYEOS_DEBUG_TOKEN = "__SESSION_TOKEN__";
 let currentTab = 0;
 let currentScroll = 0;
 let cmdQueue = [];
@@ -830,13 +866,18 @@ let runningCmd = false;
 
 function buildTracker() {
   const box = document.getElementById("trackerRows");
-  box.innerHTML = "";
+  box.replaceChildren();
   for (let i = 0; i < ROWS.length; i++) {
     const r = ROWS[i];
     const div = document.createElement("div");
     div.className = "tracker-row";
     div.id = "trow" + i;
-    div.innerHTML = "<span>0" + i + "  " + r.note + "  " + r.hz + "Hz (D:" + r.div + ")</span><span>" + r.spk + "</span>";
+    const leftSpan = document.createElement("span");
+    leftSpan.textContent = "0" + i + "  " + r.note + "  " + r.hz + "Hz (D:" + r.div + ")";
+    const rightSpan = document.createElement("span");
+    rightSpan.textContent = r.spk;
+    div.appendChild(leftSpan);
+    div.appendChild(rightSpan);
     div.onclick = () => sendTouch(200, r.y, "ROW 0" + i + " (" + r.note + ")");
     box.appendChild(div);
   }
@@ -870,7 +911,7 @@ function renderQwave() {
     document.getElementById("tab" + i).className = (i === currentTab) ? "qtab active" : "qtab";
   }
   const vp = document.getElementById("qwaveViewport");
-  vp.innerHTML = "";
+  vp.replaceChildren();
   const lines = DOCS[currentTab];
   for (let i = 0; i < lines.length; i++) {
     const d = document.createElement("div");
@@ -898,7 +939,10 @@ async function drainQueue() {
     try {
       const resp = await fetch("/api/cmd", {
         method: "POST",
-        headers: {"Content-Type": "application/json"},
+        headers: {
+          "Content-Type": "application/json",
+          "X-AyeOS-Token": AYEOS_DEBUG_TOKEN
+        },
         body: JSON.stringify(payload)
       });
       const data = await resp.json();
@@ -972,7 +1016,88 @@ apiPost({cmd: "status"}, "READY");
 """
 
 
+def parse_http_headers(header_part):
+    headers = {}
+    lines = header_part.splitlines()
+    for line in lines[1:]:
+        if ":" not in line:
+            continue
+        key, val = line.split(":", 1)
+        k = key.strip().lower()
+        v = val.strip()
+        # Reject duplicate critical security headers by marking collision
+        if k in ("origin", "authorization", "x-ayeos-token", "content-type"):
+            if k in headers:
+                headers[k] = ""
+                continue
+        headers[k] = v
+    return headers
+
+
+def is_allowed_http_origin(origin, http_port):
+    if not origin or any(c <= " " for c in origin):
+        return False
+    parsed = urllib.parse.urlsplit(origin)
+    if parsed.scheme != "http":
+        return False
+    if parsed.username is not None or parsed.password is not None:
+        return False
+    if parsed.path != "" or parsed.query != "" or parsed.fragment != "":
+        return False
+    if parsed.hostname not in ("127.0.0.1", "localhost", "::1"):
+        return False
+    return parsed.port == int(http_port)
+
+
+def is_json_content_type(content_type):
+    if not content_type:
+        return False
+    media_type = content_type.split(";", 1)[0].strip().lower()
+    return media_type == "application/json"
+
+
+def verify_http_session_token(headers, session_token):
+    if not session_token or len(session_token) < 32:
+        return False
+    provided = headers.get("x-ayeos-token", "")
+    if not provided:
+        auth = headers.get("authorization", "")
+        if auth.lower().startswith("bearer "):
+            provided = auth[7:].strip()
+    if not provided:
+        return False
+    return hmac.compare_digest(provided, session_token)
+
+
+def render_qwave_studio_html(session_token, unix_path):
+    display_sock = html.escape(unix_path, quote=True)
+    js_sock = json.dumps(unix_path)[1:-1]
+    return (
+        QWAVE_STUDIO_HTML.replace("__SESSION_TOKEN__", session_token)
+        .replace("__UNIX_SOCK_DISPLAY__", display_sock)
+        .replace("__UNIX_SOCK_JS__", js_sock)
+    )
+
+
+def _build_http_response(status_line, content_type, body_bytes):
+    headers = (
+        f"HTTP/1.1 {status_line}\r\n"
+        f"Content-Type: {content_type}\r\n"
+        "X-Content-Type-Options: nosniff\r\n"
+        "X-Frame-Options: DENY\r\n"
+        "Referrer-Policy: no-referrer\r\n"
+        "Cache-Control: no-store\r\n"
+        "Content-Security-Policy: default-src 'self'; script-src 'self' 'unsafe-inline'; "
+        "style-src 'self' 'unsafe-inline'; frame-ancestors 'none'\r\n"
+        f"Content-Length: {len(body_bytes)}\r\n"
+        "Connection: close\r\n\r\n"
+    ).encode("utf-8")
+    return headers + body_bytes
+
+
 def http_request_complete(raw_bytes):
+    if len(raw_bytes) > MAX_HTTP_BODY_BYTES + 16384:
+        return True
     if b"\r\n\r\n" not in raw_bytes:
         return False
     hdr_bytes, _, body_bytes = raw_bytes.partition(b"\r\n\r\n")
@@ -981,68 +1106,151 @@ def http_request_complete(raw_bytes):
     for line in hdr_text.splitlines():
         if line.lower().startswith("content-length:"):
             try:
-                content_len = int(line.split(":", 1)[1].strip(), 10)
+                content_len = max(0, int(line.split(":", 1)[1].strip(), 10))
             except ValueError:
                 content_len = 0
-    return len(body_bytes) >= content_len
+    return len(body_bytes) >= min(content_len, MAX_HTTP_BODY_BYTES)
 
 
-def handle_http_request(raw_bytes, device_path=None):
+def handle_http_request(
+    raw_bytes,
+    device_path=None,
+    session_token="",
+    http_port=DEFAULT_HTTP_PORT,
+    unix_path=DEFAULT_UNIX_SOCK,
+    allow_hw_write=False,
+):
     hdr_bytes, _, body_bytes = raw_bytes.partition(b"\r\n\r\n")
     header_part = hdr_bytes.decode("utf-8", errors="replace")
-    body_part = body_bytes.decode("utf-8", errors="replace")
+    body_part = body_bytes[:MAX_HTTP_BODY_BYTES].decode("utf-8", errors="replace")
     first_line = header_part.splitlines()[0] if header_part else "GET / HTTP/1.1"
     parts = first_line.split()
     method = parts[0] if len(parts) > 0 else "GET"
     path = parts[1] if len(parts) > 1 else "/"
+    headers = parse_http_headers(header_part)
 
     if method == "POST" and path == "/api/cmd":
+        sec_fetch_site = headers.get("sec-fetch-site", "").lower()
+        if sec_fetch_site and sec_fetch_site != "same-origin":
+            payload = json.dumps({"ok": False, "error": "cross_site_request_blocked"}).encode("utf-8")
+            return _build_http_response("403 Forbidden", "application/json; charset=utf-8", payload)
+        if not is_allowed_http_origin(headers.get("origin", ""), http_port):
+            payload = json.dumps({"ok": False, "error": "invalid_or_missing_origin"}).encode("utf-8")
+            return _build_http_response("403 Forbidden", "application/json; charset=utf-8", payload)
+        if not is_json_content_type(headers.get("content-type", "")):
+            payload = json.dumps(
+                {"ok": False, "error": "content_type_must_be_application_json"}
+            ).encode("utf-8")
+            return _build_http_response(
+                "415 Unsupported Media Type", "application/json; charset=utf-8", payload
+            )
+        if not verify_http_session_token(headers, session_token):
+            payload = json.dumps({"ok": False, "error": "invalid_or_missing_session_token"}).encode(
+                "utf-8"
+            )
+            return _build_http_response(
+                "401 Unauthorized", "application/json; charset=utf-8", payload
+            )
         try:
             req = json.loads(body_part.strip() or "{}")
-            resp = execute_request(req, device_path=device_path)
+            if not isinstance(req, dict):
+                raise ValueError("request body must be a JSON object")
+            resp = execute_request(
+                req, device_path=device_path, allow_hw_write=allow_hw_write
+            )
         except Exception as exc:
             resp = {"ok": False, "error": str(exc)}
         payload = json.dumps(resp).encode("utf-8")
-        headers = (
-            "HTTP/1.1 200 OK\r\n"
-            "Content-Type: application/json; charset=utf-8\r\n"
-            f"Content-Length: {len(payload)}\r\n"
-            "Connection: close\r\n\r\n"
-        ).encode("utf-8")
-        return headers + payload
+        return _build_http_response("200 OK", "application/json; charset=utf-8", payload)
 
     if path.startswith("/api/status"):
+        if not verify_http_session_token(headers, session_token):
+            payload = json.dumps({"ok": False, "error": "invalid_or_missing_session_token"}).encode(
+                "utf-8"
+            )
+            return _build_http_response(
+                "401 Unauthorized", "application/json; charset=utf-8", payload
+            )
         try:
-            resp = execute_request({"cmd": "status"}, device_path=device_path)
+            resp = execute_request(
+                {"cmd": "status"}, device_path=device_path, allow_hw_write=False
+            )
         except Exception as exc:
             resp = {"ok": False, "error": str(exc)}
         payload = json.dumps(resp).encode("utf-8")
-        headers = (
-            "HTTP/1.1 200 OK\r\n"
-            "Content-Type: application/json; charset=utf-8\r\n"
-            f"Content-Length: {len(payload)}\r\n"
-            "Connection: close\r\n\r\n"
-        ).encode("utf-8")
-        return headers + payload
+        return _build_http_response("200 OK", "application/json; charset=utf-8", payload)
 
-    payload = QWAVE_STUDIO_HTML.encode("utf-8")
-    headers = (
-        "HTTP/1.1 200 OK\r\n"
-        "Content-Type: text/html; charset=utf-8\r\n"
-        f"Content-Length: {len(payload)}\r\n"
-        "Connection: close\r\n\r\n"
-    ).encode("utf-8")
-    return headers + payload
+    if method == "GET" and path in ("/", "/index.html"):
+        payload = render_qwave_studio_html(session_token, unix_path).encode("utf-8")
+        return _build_http_response("200 OK", "text/html; charset=utf-8", payload)
+
+    payload = json.dumps({"ok": False, "error": "not_found"}).encode("utf-8")
+    return _build_http_response("404 Not Found", "application/json; charset=utf-8", payload)
 
 
-def serve_daemon(unix_path, tcp_host, tcp_port, http_port=DEFAULT_HTTP_PORT, device_path=None):
-    if os.path.exists(unix_path):
-        os.unlink(unix_path)
+def prepare_unix_socket_path(unix_path):
+    parent = os.path.dirname(os.path.abspath(unix_path))
+    if parent:
+        try:
+            pst = os.lstat(parent)
+            if stat.S_ISLNK(pst.st_mode) or not stat.S_ISDIR(pst.st_mode):
+                raise RuntimeError(f"Refusing non-directory or symlink socket parent: {parent}")
+        except FileNotFoundError:
+            os.makedirs(parent, mode=0o700, exist_ok=True)
+            os.chmod(parent, 0o700)
+        # Ensure private cache directory stays 0700
+        if os.path.basename(parent) == "ayeos":
+            try:
+                os.chmod(parent, 0o700)
+            except OSError:
+                pass
+
+    try:
+        st = os.lstat(unix_path)
+    except FileNotFoundError:
+        return
+    if stat.S_ISLNK(st.st_mode):
+        raise RuntimeError(f"Refusing to unlink symlink at UNIX socket path: {unix_path}")
+    if not stat.S_ISSOCK(st.st_mode):
+        raise RuntimeError(f"Refusing to unlink non-socket file at UNIX socket path: {unix_path}")
+    if st.st_uid != os.getuid():
+        raise RuntimeError(f"Refusing to unlink UNIX socket owned by another UID: {unix_path}")
+    os.unlink(unix_path)
+
+
+def bind_private_unix_socket(unix_path):
+    prepare_unix_socket_path(unix_path)
     unix_srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    unix_srv.bind(unix_path)
-    os.chmod(unix_path, 0o666)
+    old_umask = os.umask(0o177)
+    try:
+        unix_srv.bind(unix_path)
+    finally:
+        os.umask(old_umask)
+    os.chmod(unix_path, 0o600)
     unix_srv.listen(8)
     unix_srv.setblocking(False)
+    return unix_srv
+
+
+def safe_unlink_unix_socket(unix_path):
+    try:
+        st = os.lstat(unix_path)
+    except FileNotFoundError:
+        return
+    if stat.S_ISSOCK(st.st_mode) and not stat.S_ISLNK(st.st_mode) and st.st_uid == os.getuid():
+        os.unlink(unix_path)
+
+
+def serve_daemon(
+    unix_path,
+    tcp_host,
+    tcp_port,
+    http_port=DEFAULT_HTTP_PORT,
+    device_path=None,
+    allow_hw_write=False,
+):
+    session_token = secrets.token_hex(32)
+    unix_srv = bind_private_unix_socket(unix_path)
 
     tcp_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     tcp_srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -1050,9 +1258,10 @@ def serve_daemon(unix_path, tcp_host, tcp_port, http_port=DEFAULT_HTTP_PORT, dev
     tcp_srv.listen(8)
     tcp_srv.setblocking(False)
 
+    # HTTP debug UI MUST bind strictly to 127.0.0.1
     http_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     http_srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    http_srv.bind((tcp_host, http_port))
+    http_srv.bind((HTTP_BIND_HOST, http_port))
     http_srv.listen(8)
     http_srv.setblocking(False)
 
@@ -1069,8 +1278,11 @@ def serve_daemon(unix_path, tcp_host, tcp_port, http_port=DEFAULT_HTTP_PORT, dev
             {
                 "daemon": "ayeos-debug-socket-v1",
                 "unix_socket": unix_path,
+                "unix_socket_mode": "0600",
                 "tcp_socket": f"{tcp_host}:{tcp_port}",
-                "qwave_http_studio": f"http://{tcp_host}:{http_port}",
+                "qwave_http_studio": f"http://{HTTP_BIND_HOST}:{http_port}",
+                "allow_hw_write": bool(allow_hw_write),
+                "http_auth": "per-launch-csprng-session-token+strict-origin+application-json",
                 "status": "listening",
             }
         ),
@@ -1112,7 +1324,14 @@ def serve_daemon(unix_path, tcp_host, tcp_port, http_port=DEFAULT_HTTP_PORT, dev
                         http_clients.pop(fd, None)
                         buffers.pop(fd, None)
                         try:
-                            out = handle_http_request(raw, device_path=device_path)
+                            out = handle_http_request(
+                                raw,
+                                device_path=device_path,
+                                session_token=session_token,
+                                http_port=http_port,
+                                unix_path=unix_path,
+                                allow_hw_write=allow_hw_write,
+                            )
                             conn.setblocking(True)
                             conn.sendall(out)
                         except OSError:
@@ -1143,7 +1362,11 @@ def serve_daemon(unix_path, tcp_host, tcp_port, http_port=DEFAULT_HTTP_PORT, dev
                         line = line_bytes.decode("utf-8", errors="replace")
                         try:
                             req = parse_line_to_request(line)
-                            resp = execute_request(req, device_path=device_path)
+                            resp = execute_request(
+                                req,
+                                device_path=device_path,
+                                allow_hw_write=allow_hw_write,
+                            )
                         except Exception as exc:
                             resp = {"ok": False, "error": str(exc)}
                         out_bytes = (json.dumps(resp) + "\n").encode("utf-8")
@@ -1159,8 +1382,7 @@ def serve_daemon(unix_path, tcp_host, tcp_port, http_port=DEFAULT_HTTP_PORT, dev
         unix_srv.close()
         tcp_srv.close()
         http_srv.close()
-        if os.path.exists(unix_path):
-            os.unlink(unix_path)
+        safe_unlink_unix_socket(unix_path)
 
 
 def send_via_unix_socket(unix_path, req):
@@ -1183,17 +1405,38 @@ def send_via_unix_socket(unix_path, req):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--serve", action="store_true", help="Run background UNIX + TCP + Qwave HTTP Studio daemon")
-    parser.add_argument("--unix-sock", default=DEFAULT_UNIX_SOCK, help="UNIX socket path")
-    parser.add_argument("--tcp-host", default=DEFAULT_TCP_HOST, help="TCP bind host")
+    parser.add_argument(
+        "--unix-sock",
+        default=default_unix_socket_path(),
+        help="Private 0600 UNIX socket path (default: $XDG_RUNTIME_DIR/ayeos-debug.sock or ~/.cache/ayeos/ayeos-debug.sock)",
+    )
+    parser.add_argument("--tcp-host", default=DEFAULT_TCP_HOST, help="TCP bind host (default: 127.0.0.1)")
     parser.add_argument("--tcp-port", type=int, default=DEFAULT_TCP_PORT, help="TCP bind port")
-    parser.add_argument("--http-port", type=int, default=DEFAULT_HTTP_PORT, help="Qwave HTTP Studio bind port")
+    parser.add_argument(
+        "--http-port",
+        type=int,
+        default=DEFAULT_HTTP_PORT,
+        help="Qwave HTTP Studio bind port (always bound to 127.0.0.1)",
+    )
+    parser.add_argument(
+        "--allow-hw-write",
+        action="store_true",
+        help="Enable dangerous hardware write/reboot commands (mmio_write, pmic_write, pa_write, spi_xfer, ota_reboot)",
+    )
     parser.add_argument("--device", help="Explicit /dev/bus/usb/BBB/DDD device path")
     parser.add_argument("--direct", action="store_true", help="Bypass socket daemon and talk to USB directly")
     parser.add_argument("command", nargs="*", help="Debug command (e.g. status, scroll 1 0, touch 160 1100, ota_reboot)")
     args = parser.parse_args()
 
     if args.serve:
-        serve_daemon(args.unix_sock, args.tcp_host, args.tcp_port, http_port=args.http_port, device_path=args.device)
+        serve_daemon(
+            args.unix_sock,
+            args.tcp_host,
+            args.tcp_port,
+            http_port=args.http_port,
+            device_path=args.device,
+            allow_hw_write=args.allow_hw_write,
+        )
         return
 
     cmd_line = " ".join(args.command) if args.command else "status"
@@ -1205,7 +1448,7 @@ def main():
             return
         except OSError:
             pass
-    resp = execute_request(req, device_path=args.device)
+    resp = execute_request(req, device_path=args.device, allow_hw_write=args.allow_hw_write)
     print(json.dumps(resp, indent=2))
 
 
